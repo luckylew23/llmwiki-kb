@@ -1,0 +1,1148 @@
+#!/usr/bin/env python3
+"""kb —— 轻量 llmwiki 混合检索内核（单文件、零必需依赖）。
+
+raw 目录即事实源；索引与协议全部外置；查询即自动增量同步；支持自动向上定位库根
+与会话级目录作用域。默认 feature-hashing 向量 + BM25 + RRF(k=60)，可选
+sentence-transformers 语义向量。
+
+常用命令：
+  kb init <root>                     首次：外部建索引 + 生成协议，raw 内零新增
+  kb ask <任意目录> "问题"             自动定位库根与作用域，混合检索带出处
+  kb ask . "问题" --json              Agent 结构化调用
+  kb topics <root>                   查看主题目录树
+  kb lint <root>                     只读体检（分级）
+  kb watch <root>                    可选常驻监听
+  kb doctor [root]                   环境自检
+  kb install                         安装为全局 kb 命令
+"""
+
+import argparse
+import contextlib
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import sys
+import time
+from collections import Counter, defaultdict
+from datetime import date, datetime
+
+VERSION = "5.0.0"
+DEFAULT_EXTS = (".md", ".markdown", ".txt", ".text")
+DEFAULT_ST_MODEL = "BAAI/bge-small-zh-v1.5"
+DEFAULT_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章：{q}"
+HASH_DIM = 1024
+MAX_CHUNK_CHARS = 1000
+RRF_K = 60
+TOPIC_BOOST = 1.6
+SKIP_DIRS = {".git", ".obsidian", ".trash", "node_modules", "__pycache__", ".llmwiki"}
+VALID_STATUS = {"active", "draft", "deprecated"}
+
+HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+FENCE_RE = re.compile(r"^\s*(```|~~~)")
+WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)")
+
+
+# ------------------------------------------------------------------ front matter
+
+def parse_front_matter(text):
+    """解析 YAML 子集 front matter，返回 (meta, body, body_start_line_1based)。"""
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return {}, text, 1
+    end = None
+    for i in range(1, len(lines)):
+        if lines[i].strip() in ("---", "..."):
+            end = i
+            break
+    if end is None:
+        return {}, text, 1
+
+    meta = {}
+    i = 1
+    while i < end:
+        line = lines[i]
+        if not line.strip() or line.lstrip().startswith("#"):
+            i += 1
+            continue
+        m = re.match(r"^([A-Za-z0-9_-]+)\s*:\s*(.*)$", line)
+        if not m:
+            i += 1
+            continue
+        key, val = m.group(1), m.group(2).strip()
+        if val == "":
+            items = []
+            j = i + 1
+            while j < end and re.match(r"^\s*-\s+(.+)$", lines[j]):
+                items.append(_scalar(lines[j].strip()[2:].strip()))
+                j += 1
+            if items:
+                meta[key] = items
+                i = j
+                continue
+            meta[key] = ""
+            i += 1
+        elif val.startswith("[") and val.endswith("]"):
+            meta[key] = [_scalar(x) for x in val[1:-1].split(",") if x.strip()]
+        else:
+            meta[key] = _scalar(val)
+        i += 1
+    return meta, "\n".join(lines[end + 1:]), end + 2
+
+
+def _scalar(s):
+    s = s.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1]
+    return s
+
+
+# ------------------------------------------------------------------ 分块
+
+def topic_path(rel):
+    """由相对路径推导主题链：项目管理/架构/ADR.md → 项目管理 › 架构"""
+    return " › ".join(rel.split("/")[:-1])
+
+
+def chunk_markdown(rel_path, body, start_line, meta):
+    """按标题层级切块，代码块不打断；过长段落按空行再拆；行号严格对齐原文件。"""
+    lines = body.splitlines()
+    sections = []
+    heading_stack = {}
+    in_fence = False
+    cur = None
+
+    for idx, line in enumerate(lines):
+        lineno = start_line + idx
+        if FENCE_RE.match(line):
+            in_fence = not in_fence
+        hm = HEADING_RE.match(line) if not in_fence else None
+        if hm:
+            level = len(hm.group(1))
+            title = hm.group(2).strip()
+            heading_stack = {k: v for k, v in heading_stack.items() if k < level}
+            heading_stack[level] = title
+            if cur:
+                cur["end"] = lineno - 1
+                sections.append(cur)
+            cur = {"start": lineno, "end": lineno,
+                   "heading": " › ".join(heading_stack[k] for k in sorted(heading_stack)),
+                   "lines": [line]}
+        else:
+            if cur is None:
+                cur = {"start": lineno, "end": lineno, "heading": "", "lines": []}
+            cur["lines"].append(line)
+            cur["end"] = lineno
+    if cur:
+        sections.append(cur)
+
+    chunks = []
+    for sec in sections:
+        for sub in _split_long_lines(sec["lines"], sec["start"], MAX_CHUNK_CHARS):
+            text = "\n".join(sub[1]).strip()
+            if not text or (len(sub[1]) == 1 and HEADING_RE.match(sub[1][0])):
+                continue
+            chunks.append(_make_chunk(rel_path, sub[0], sub[2], sec["heading"], text, meta))
+    return chunks
+
+
+def chunk_plain(rel_path, body, start_line, meta):
+    chunks = []
+    for sub in _split_long_lines(body.splitlines(), start_line, MAX_CHUNK_CHARS):
+        text = "\n".join(sub[1]).strip()
+        if text:
+            chunks.append(_make_chunk(rel_path, sub[0], sub[2], "", text, meta))
+    return chunks
+
+
+def _make_chunk(rel_path, line_start, line_end, heading_path, text, meta):
+    return {
+        "id": f"{rel_path}#{line_start}",
+        "path": rel_path,
+        "line_start": line_start,
+        "line_end": line_end,
+        "heading_path": heading_path,
+        "topic_path": topic_path(rel_path),
+        "meta": meta,
+        "text": text,
+    }
+
+
+def _split_long_lines(lines, start_line, limit):
+    paragraphs, buf, buf_start = [], [], None
+    for idx, line in enumerate(lines):
+        lineno = start_line + idx
+        if not line.strip():
+            if buf:
+                paragraphs.append((buf_start, buf, lineno - 1))
+                buf, buf_start = [], None
+        else:
+            if buf_start is None:
+                buf_start = lineno
+            buf.append(line)
+    if buf:
+        paragraphs.append((buf_start, buf, start_line + len(lines) - 1))
+
+    out = []
+    for p_start, p_lines, p_end in paragraphs:
+        cur, cur_start, cur_chars = [], p_start, 0
+        for idx, line in enumerate(p_lines):
+            lineno = p_start + idx
+            size = len(line) + 1
+            if cur and cur_chars + size > limit:
+                out.append((cur_start, cur, lineno - 1))
+                cur, cur_start, cur_chars = [], lineno, 0
+            cur.append(line)
+            cur_chars += size
+        if cur:
+            out.append((cur_start, cur, p_end))
+    return out
+
+
+def search_text(chunk):
+    head = chunk["heading_path"] + "\n" if chunk["heading_path"] else ""
+    topic = chunk["topic_path"] + "\n" if chunk["topic_path"] else ""
+    return topic + head + chunk["text"]
+
+
+# ------------------------------------------------------------------ 分词与向量
+
+def tokenize(text):
+    """中英混合分词：英文/数字词 + 中文 bigram（单字兜底）。"""
+    t = text.lower()
+    tokens = re.findall(r"[a-z0-9_]+", t)
+    for m in re.finditer(r"[\u4e00-\u9fff]+", t):
+        s = m.group()
+        if len(s) == 1:
+            tokens.append(s)
+        else:
+            tokens.extend(s[i:i + 2] for i in range(len(s) - 1))
+    return tokens
+
+
+def hash_embedding(text, dim=HASH_DIM):
+    """确定性 feature-hashing 向量：零模型、零依赖，提供词面语义近似。"""
+    vec = [0.0] * dim
+    for tok, cnt in Counter(tokenize(text)).items():
+        h = int.from_bytes(hashlib.blake2b(tok.encode("utf-8"), digest_size=8).digest(), "big")
+        sign = 1.0 if (h >> 63) & 1 else -1.0
+        vec[h % dim] += sign * (1.0 + math.log(cnt))
+    return _normalize(vec)
+
+
+def _normalize(vec):
+    norm = math.sqrt(sum(x * x for x in vec))
+    return [x / norm for x in vec] if norm else list(vec)
+
+
+_ST_CACHE = {}
+
+
+def load_st_model(name):
+    if name not in _ST_CACHE:
+        try:
+            from sentence_transformers import SentenceTransformer
+        except ImportError:
+            raise RuntimeError("未安装 sentence-transformers；请 pip install sentence-transformers 或改用 --backend hash")
+        _ST_CACHE[name] = SentenceTransformer(name)
+    return _ST_CACHE[name]
+
+
+def resolve_backend(wanted):
+    if wanted == "hash":
+        return "hash", None
+    if wanted == "st":
+        return "st", os.environ.get("KB_EMB_MODEL", DEFAULT_ST_MODEL)
+    try:
+        import sentence_transformers  # noqa: F401
+        return "st", os.environ.get("KB_EMB_MODEL", DEFAULT_ST_MODEL)
+    except ImportError:
+        return "hash", None
+
+
+def encode_texts(texts, backend, model, is_query=False):
+    if backend == "hash":
+        return [hash_embedding(t) for t in texts]
+    m = load_st_model(model)
+    if is_query:
+        tpl = os.environ.get("KB_QUERY_INSTRUCTION", DEFAULT_QUERY_INSTRUCTION)
+        if tpl and tpl.lower() != "none" and "{q}" in tpl:
+            texts = [tpl.format(q=t) for t in texts]
+    raw = m.encode(texts, normalize_embeddings=True, show_progress_bar=False)
+    return [_normalize([float(x) for x in v]) for v in raw]
+
+
+# ------------------------------------------------------------------ 路径、定位与锁
+
+def index_root():
+    return os.environ.get("KB_INDEX_ROOT") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or "~/.cache", "llmwiki")
+
+
+def index_base(root, explicit=None):
+    """索引根目录：--index-dir > KB_INDEX_DIR > ~/.cache/llmwiki/<库名-指纹>。"""
+    target = explicit or os.environ.get("KB_INDEX_DIR")
+    if target:
+        return os.path.abspath(os.path.expanduser(target))
+    abs_root = os.path.abspath(root)
+    digest = hashlib.sha256(abs_root.encode("utf-8")).hexdigest()[:10]
+    name = re.sub(r"[^\w\u4e00-\u9fff-]+", "_", os.path.basename(abs_root) or "kb")[:32]
+    return os.path.join(os.path.expanduser(index_root()), f"{name}-{digest}")
+
+
+def index_paths(root, explicit=None):
+    d = index_base(root, explicit)
+    return (d, os.path.join(d, "manifest.json"), os.path.join(d, "lex.json"),
+            os.path.join(d, "vec.json"), os.path.join(d, "AGENTS.md"))
+
+
+def load_json(path, default):
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return default
+
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def locate_root(cwd, explicit=None):
+    """从 cwd 逐级向上找已 init 的库根，返回 (root, index_dir, manifest)。"""
+    if explicit:
+        base, m_path, _, _, _ = index_paths(cwd, explicit)
+        m = load_json(m_path, None)
+        return (m.get("root", os.path.abspath(cwd)) if m else None), base, m
+    cur = os.path.abspath(os.path.expanduser(cwd))
+    while True:
+        base, m_path, _, _, _ = index_paths(cur)
+        m = load_json(m_path, None)
+        if m and m.get("root") == cur:
+            return cur, base, m
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None, None, None
+        cur = parent
+
+
+def require_root(target, explicit=None):
+    """解析入库根：若在子目录，自动向上定位；否则报错提示 init。"""
+    given = os.path.abspath(os.path.expanduser(target))
+    root, base, manifest = locate_root(given, explicit)
+    if not root:
+        die("未找到已初始化的文档库。请先在其顶层目录运行：kb.py init <顶层目录>")
+    return root, base, manifest
+
+
+@contextlib.contextmanager
+def index_lock(base, timeout=30.0):
+    """跨平台单写者文件锁；残留锁（进程已退出）自动回收。"""
+    os.makedirs(base, exist_ok=True)
+    lock = os.path.join(base, ".lock")
+    deadline = time.time() + timeout
+    while True:
+        try:
+            os.mkdir(lock)
+            with open(os.path.join(lock, "owner"), "w", encoding="utf-8") as f:
+                f.write(str(os.getpid()))
+            break
+        except FileExistsError:
+            _reap_stale_lock(lock)
+            if time.time() > deadline:
+                raise RuntimeError("索引正被其他进程占用，请稍后重试")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        try:
+            owner = os.path.join(lock, "owner")
+            if os.path.exists(owner):
+                os.remove(owner)
+            os.rmdir(lock)
+        except OSError:
+            pass
+
+
+def _reap_stale_lock(lock):
+    owner = os.path.join(lock, "owner")
+    try:
+        with open(owner, "r", encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        return
+    except (OSError, ValueError):
+        pass
+    try:
+        if os.path.exists(owner):
+            os.remove(owner)
+        os.rmdir(lock)
+    except OSError:
+        pass
+
+
+def die(msg, code=1):
+    print(msg, file=sys.stderr)
+    sys.exit(code)
+
+
+# ------------------------------------------------------------------ 扫描与 ingest
+
+def scan_files(root, exts, follow_links=False):
+    found, seen = [], set()
+    root_real = os.path.realpath(root)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=follow_links):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+        if follow_links:
+            real = os.path.realpath(dirpath)
+            if real in seen and real != root_real:
+                dirnames[:] = []
+                continue
+            seen.add(real)
+        for fn in filenames:
+            if fn.startswith("."):
+                continue
+            if os.path.splitext(fn)[1].lower() in exts:
+                found.append(os.path.relpath(os.path.join(dirpath, fn), root).replace(os.sep, "/"))
+    return sorted(found)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(65536), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def do_build(root, ext_str, backend_wanted, reindex=False, explicit=None,
+             follow_links=False, quiet=False):
+    """增量构建核心：只重算 sha256 变更文件，向量按块 ID 复用；无变更则不写盘。"""
+    idx_dir, m_path, l_path, v_path, _ = index_paths(root, explicit)
+    exts = tuple(e.strip().lower() for e in ext_str.split(",") if e.strip())
+    t0 = time.time()
+
+    with index_lock(idx_dir):
+        old_manifest = load_json(m_path, None) or {}
+        old_vec = load_json(v_path, {})
+        old_files = old_manifest.get("files", {})
+        old_chunks = old_manifest.get("chunks", [])
+        old_cfg = old_manifest.get("config", {})
+        backend, model = resolve_backend(backend_wanted)
+        if reindex:
+            old_files, old_chunks, old_vec = {}, {}, {}
+
+        current = scan_files(root, exts, follow_links=follow_links)
+        current_set = set(current)
+        new_files, chunks = {}, []
+        reused = 0
+        for rel in current:
+            full = os.path.join(root, rel)
+            digest = sha256_file(full)
+            prev = old_files.get(rel)
+            if prev and prev.get("sha256") == digest and prev.get("exts") == list(exts):
+                new_files[rel] = prev
+                chunks.extend(c for c in old_chunks if c["path"] == rel)
+                reused += 1
+            else:
+                with open(full, "r", encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+                meta, body, start_line = parse_front_matter(text)
+                ext = os.path.splitext(rel)[1].lower()
+                file_chunks = (chunk_markdown if ext in (".md", ".markdown") else chunk_plain)(
+                    rel, body, start_line, meta)
+                new_files[rel] = {"sha256": digest, "exts": list(exts), "meta": meta}
+                chunks.extend(file_chunks)
+
+        consistent = old_vec.get("backend") == backend and old_vec.get("model") == model
+        cache = old_vec.get("vectors", {}) if consistent else {}
+        valid_ids = {c["id"] for c in chunks}
+        cache = {k: v for k, v in cache.items() if k in valid_ids}
+
+        missing = [c for c in chunks if c["id"] not in cache]
+        if missing:
+            dim = len(encode_texts(["维度探测"], backend, model)[0])
+            if cache and len(next(iter(cache.values()))) != dim:
+                cache, missing = {}, chunks
+            for i in range(0, len(missing), 64):
+                batch = missing[i:i + 64]
+                vecs = encode_texts([search_text(c) for c in batch], backend, model)
+                for c, v in zip(batch, vecs):
+                    cache[c["id"]] = v
+        else:
+            dim = len(next(iter(cache.values()))) if cache else (HASH_DIM if backend == "hash" else 0)
+
+        added = len(current_set - set(old_files))
+        removed = len(set(old_files) - current_set)
+        changed = len(current_set & set(old_files)) - reused
+        cfg_changed = (old_cfg.get("follow_links", False) != follow_links)
+        dirty = bool(reindex or added or removed or changed or missing or cfg_changed or not old_manifest)
+        if dirty:
+            lex = build_lex(chunks)
+            save_json(m_path, {
+                "version": 5,
+                "updated": datetime.now().isoformat(timespec="seconds"),
+                "root": root,
+                "config": {"ext": ext_str, "backend": backend_wanted, "follow_links": follow_links},
+                "backend": backend, "model": model, "dim": dim,
+                "files": new_files, "chunks": chunks,
+            })
+            save_json(l_path, lex)
+            save_json(v_path, {"backend": backend, "model": model, "dim": dim, "vectors": cache})
+
+    summary = {"files": len(current), "chunks": len(chunks), "added": added,
+               "changed": changed, "removed": removed, "reused": reused,
+               "new_vecs": len(missing), "backend": backend, "model": model,
+               "dirty": dirty, "index_dir": idx_dir, "seconds": time.time() - t0}
+    if not quiet:
+        print(f"build 完成：{len(current)} 文件（新增 {added} / 变更 {changed} / 删除 {removed} / 指纹复用 {reused}）")
+        print(f"          {len(chunks)} 块 · 后端 {backend}{(' / ' + model) if model else ''} · 新算向量 {len(missing)} · {summary['seconds']:.2f}s")
+        print(f"          索引目录 {idx_dir}")
+    return summary
+
+
+def sync_index(root, explicit=None, verbose=False, backend=None, ext=None,
+               reindex=False, follow_links=None):
+    """自动追平：沿用上次 build 的配置，仅对 sha256 变化的文件增量更新。"""
+    _, m_path, _, _, _ = index_paths(root, explicit)
+    old = load_json(m_path, None) or {}
+    cfg = old.get("config", {})
+    fl = follow_links if follow_links is not None else cfg.get("follow_links", False)
+    summary = do_build(
+        root,
+        ext or cfg.get("ext", ",".join(DEFAULT_EXTS)),
+        backend or cfg.get("backend", "auto"),
+        reindex=reindex, explicit=explicit, follow_links=fl, quiet=True,
+    )
+    if verbose and summary["dirty"] and not reindex:
+        print(f"自动同步：{summary['added']} 新增 / {summary['changed']} 变更 / {summary['removed']} 删除 · "
+              f"新算向量 {summary['new_vecs']} · 索引 {summary['index_dir']}")
+    return summary
+
+
+def file_signature(root, exts, follow_links=False):
+    sig = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=follow_links):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
+        for fn in filenames:
+            if fn.startswith("."):
+                continue
+            if os.path.splitext(fn)[1].lower() in exts:
+                full = os.path.join(dirpath, fn)
+                st = os.stat(full)
+                sig[os.path.relpath(full, root).replace(os.sep, "/")] = (st.st_mtime_ns, st.st_size)
+    return sig
+
+
+def build_lex(chunks):
+    postings = defaultdict(list)
+    lengths = []
+    for i, c in enumerate(chunks):
+        toks = tokenize(search_text(c))
+        topic_toks = set(tokenize(c.get("topic_path", "")))
+        lengths.append(len(toks))
+        counts = Counter(toks)
+        # 目录主题词额外加权，体现「目录即主题分类」
+        for tok in topic_toks:
+            counts[tok] = counts.get(tok, 0) + max(1, int(round((TOPIC_BOOST - 1) * 3)))
+        for tok, cnt in counts.items():
+            postings[tok].append([i, cnt])
+    return {"postings": dict(postings),
+            "df": {k: len(v) for k, v in postings.items()},
+            "lengths": lengths,
+            "avgdl": (sum(lengths) / len(lengths)) if lengths else 0.0}
+
+
+# ------------------------------------------------------------------ query
+
+def bm25_rank(lex, tokens, allowed, topn):
+    n = len(lex["lengths"])
+    avgdl = lex["avgdl"] or 1.0
+    k1, b = 1.5, 0.75
+    scores = defaultdict(float)
+    for tok in set(tokens):
+        plist = lex["postings"].get(tok)
+        if not plist:
+            continue
+        idf = math.log(1.0 + (n - len(plist) + 0.5) / (len(plist) + 0.5))
+        for i, tf in plist:
+            if i not in allowed:
+                continue
+            dl = lex["lengths"][i]
+            scores[i] += idf * tf * (k1 + 1.0) / (tf + k1 * (1.0 - b + b * dl / avgdl))
+    return sorted(((i, s) for i, s in scores.items() if s > 0), key=lambda x: -x[1])[:topn]
+
+
+def vec_rank(vecs, qvec, allowed, topn):
+    scores = []
+    for i in allowed:
+        v = vecs.get(i)
+        if v is not None:
+            scores.append((i, sum(a * b for a, b in zip(qvec, v))))
+    return sorted(scores, key=lambda x: -x[1])[:topn]
+
+
+def rrf_fuse(lex_ranked, vec_ranked, k=RRF_K):
+    scores = defaultdict(float)
+    for rank, (i, _) in enumerate(lex_ranked, 1):
+        scores[i] += 1.0 / (k + rank)
+    for rank, (i, _) in enumerate(vec_ranked, 1):
+        scores[i] += 1.0 / (k + rank)
+    return sorted(scores.items(), key=lambda x: -x[1])
+
+
+def status_allowed(meta, wanted, strict=False):
+    """默认 --status active 语义：排除 deprecated/draft，未标注视为有效。"""
+    s = (meta.get("status") or "").lower()
+    if not wanted:
+        return True
+    w = wanted.lower()
+    if not strict and w == "active":
+        return s not in ("deprecated", "draft")
+    return s == w
+
+
+def path_allowed(rel, prefix):
+    if not prefix:
+        return True
+    p = prefix.strip().replace("\\", "/").strip("/")
+    return not p or rel == p or rel.startswith(p + "/")
+
+
+def as_list(v):
+    if v is None:
+        return []
+    return v if isinstance(v, list) else [v]
+
+
+def resolve_scope(root, given, args):
+    if args.no_scope:
+        return ""
+    if args.path:
+        return args.path
+    if root != given and given.startswith(root + os.sep):
+        return os.path.relpath(given, root).replace(os.sep, "/")
+    return ""
+
+
+def cmd_ask(args):
+    given = os.path.abspath(os.path.expanduser(args.root))
+    root, base, _ = locate_root(given, args.index_dir)
+    if not root:
+        if args.index_dir:
+            root = given
+        else:
+            die("未找到已初始化的文档库。请先在其顶层目录运行：kb.py init <顶层目录>")
+    sync = sync_index(root, args.index_dir, verbose=(args.verbose and not args.json))
+    _, m_path, l_path, v_path, _ = index_paths(root, args.index_dir)
+    manifest = load_json(m_path, None)
+    if not manifest:
+        die("索引构建失败，请运行：kb.py build " + root)
+    lex = load_json(l_path, {})
+    raw_vecs = load_json(v_path, {}).get("vectors", {})
+    chunks = manifest["chunks"]
+    vecs = {i: raw_vecs.get(c["id"]) for i, c in enumerate(chunks)}
+    scope = resolve_scope(root, given, args)
+
+    allowed = set()
+    for i, c in enumerate(chunks):
+        meta = c.get("meta", {})
+        if not status_allowed(meta, args.status, args.strict_status):
+            continue
+        if args.tag and args.tag not in as_list(meta.get("tags", [])):
+            continue
+        if not path_allowed(c["path"], scope):
+            continue
+        allowed.add(i)
+
+    pool = max(args.topk * 4, 20)
+    lex_ranked, vec_ranked = [], []
+    if args.mode in ("hybrid", "lex"):
+        lex_ranked = bm25_rank(lex, tokenize(args.query), allowed, pool)
+    if args.mode in ("hybrid", "sem"):
+        qvec = encode_texts([args.query], manifest.get("backend", "hash"),
+                            manifest.get("model"), is_query=True)[0]
+        vec_ranked = vec_rank(vecs, qvec, allowed, pool)
+
+    if args.explain and not args.json:
+        print("[词法 BM25 top5]")
+        for i, s in lex_ranked[:5]:
+            print(f"  {s:7.3f}  [{chunks[i]['path']}#L{chunks[i]['line_start']}] {chunks[i]['heading_path']}")
+        print("[语义 top5]")
+        for i, s in vec_ranked[:5]:
+            print(f"  {s:7.3f}  [{chunks[i]['path']}#L{chunks[i]['line_start']}] {chunks[i]['heading_path']}")
+        print()
+
+    ranked = (lex_ranked if args.mode == "lex" else vec_ranked if args.mode == "sem"
+              else rrf_fuse(lex_ranked, vec_ranked))
+    lex_rank_map = {i: r for r, (i, _) in enumerate(lex_ranked, 1)}
+    vec_rank_map = {i: r for r, (i, _) in enumerate(vec_ranked, 1)}
+
+    backend = manifest.get("backend", "hash")
+    min_vec = args.min_vec
+    if min_vec is None:
+        min_vec = 0.08 if backend == "hash" else 0.30
+    empty = False
+    if args.mode in ("hybrid", "sem") and vec_ranked and min_vec > 0 and vec_ranked[0][1] < min_vec:
+        empty = True
+    if backend == "hash" and ranked:
+        qtok = set(tokenize(args.query))
+        need = min(2, len(qtok))
+        best_hits = max(len(qtok & set(tokenize(search_text(chunks[i])))) for i, _ in ranked[:3])
+        if best_hits < need:
+            empty = True
+    if not ranked:
+        empty = True
+
+    hits = []
+    if not empty:
+        for rank, (i, score) in enumerate(ranked[:args.topk], 1):
+            c = chunks[i]
+            hits.append({
+                "rank": rank, "path": c["path"], "line_start": c["line_start"],
+                "line_end": c["line_end"], "heading_path": c["heading_path"],
+                "topic_path": c["topic_path"], "text": c["text"],
+                "score": round(score, 6),
+                "bm25_rank": lex_rank_map.get(i), "vec_rank": vec_rank_map.get(i),
+                "citation": f"[{c['path']}#L{c['line_start']}]",
+            })
+
+    if args.json:
+        print(json.dumps({
+            "version": VERSION, "query": args.query, "root": root,
+            "scope": scope, "backend": backend, "synced": sync["dirty"],
+            "empty": empty, "hits": hits,
+        }, ensure_ascii=False, indent=2))
+        return
+
+    if scope and args.verbose:
+        print(f"[scope: {scope}/]")
+    if empty:
+        print("文档库中没有相关内容。")
+        return
+    for h in hits:
+        tags = []
+        if h["bm25_rank"]:
+            tags.append(f"BM25 #{h['bm25_rank']}")
+        if h["vec_rank"]:
+            tags.append(f"VEC #{h['vec_rank']}")
+        head = f"{h['heading_path']} › " if h["heading_path"] else ""
+        print(f"{h['rank']}. {h['citation']} {head}score={h['score']:.4f} ({', '.join(tags)})")
+        snippet = h["text"].replace("\n", " ")
+        if len(snippet) > args.snippet:
+            snippet = snippet[:args.snippet] + "…"
+        print(f"   {snippet}")
+
+
+# ------------------------------------------------------------------ 命令实现
+
+def cmd_init(args):
+    given = os.path.abspath(os.path.expanduser(args.root))
+    root = given
+    if not args.standalone:
+        found, _, manifest = locate_root(given)
+        if found and found != given:
+            root = found
+        elif found:
+            die("该库已初始化；如需重建请运行：kb.py build " + found)
+    base, m_path, l_path, v_path, proto = index_paths(root, args.index_dir)
+    os.makedirs(base, exist_ok=True)
+    with open(proto, "w", encoding="utf-8") as f:
+        f.write(render_protocol(root, base))
+    s = sync_index(root, args.index_dir, verbose=False, backend=args.backend,
+                   ext=args.ext, reindex=True, follow_links=args.follow_links)
+    print(f"索引：{s['files']} 文件 · {s['chunks']} 块 · 后端 {s['backend']}{(' / ' + s['model']) if s['model'] else ''}")
+    print(f"位置：{base}")
+    print(f"协议：{proto}")
+    print("raw 目录内零新增文件；agent 会话开始先读上述协议文件。")
+
+
+def cmd_build(args):
+    root, _, _ = require_root(args.root, args.index_dir)
+    do_build(root, args.ext, args.backend, reindex=args.reindex,
+             explicit=args.index_dir, follow_links=args.follow_links)
+
+
+def cmd_locate(args):
+    given = os.path.abspath(os.path.expanduser(args.root))
+    root, base, manifest = locate_root(given, args.index_dir)
+    if not root:
+        die("未找到已初始化的文档库；请先运行：kb.py init <顶层目录>")
+    scope = resolve_scope(root, given, args)
+    result = {"root": root, "index_dir": base,
+              "protocol": os.path.join(base, "AGENTS.md"), "scope": scope,
+              "backend": manifest.get("backend"), "updated": manifest.get("updated")}
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        for k, v in result.items():
+            print(f"{k}: {v}")
+
+
+def cmd_protocol(args):
+    root, base, _ = require_root(args.root, args.index_dir)
+    proto = os.path.join(base, "AGENTS.md")
+    if not os.path.exists(proto):
+        with open(proto, "w", encoding="utf-8") as f:
+            f.write(render_protocol(root, base))
+    with open(proto, "r", encoding="utf-8") as f:
+        sys.stdout.write(f.read())
+
+
+def cmd_topics(args):
+    root, _, _ = require_root(args.root, args.index_dir)
+    sync_index(root, args.index_dir, verbose=args.verbose)
+    _, m_path, _, _, _ = index_paths(root, args.index_dir)
+    m = load_json(m_path, None) or {}
+    tree = defaultdict(lambda: {"files": set(), "chunks": 0})
+    for c in m.get("chunks", []):
+        parts = c["path"].split("/")[:-1]
+        keys = ["(根目录)"] if not parts else ["/".join(parts[:d]) for d in range(1, len(parts) + 1)]
+        for key in keys:
+            tree[key]["files"].add(c["path"])
+            tree[key]["chunks"] += 1
+    if not tree:
+        print("暂无文档。")
+        return
+    for key in sorted(tree):
+        indent = "" if key == "(根目录)" else "  " * key.count("/")
+        t = tree[key]
+        print(f"{indent}{key}/  {len(t['files'])} 文件 · {t['chunks']} 块")
+
+
+def cmd_stats(args):
+    root, base, _ = require_root(args.root, args.index_dir)
+    if not args.no_sync:
+        sync_index(root, args.index_dir, verbose=args.verbose)
+    _, m_path, _, _, _ = index_paths(root, args.index_dir)
+    m = load_json(m_path, None)
+    if not m:
+        print("尚未建立索引。")
+        return
+    status = Counter((c.get("meta", {}).get("status") or "未标注") for c in m["chunks"])
+    print(f"raw: {m.get('root', root)}")
+    print(f"索引: {base}")
+    print(f"文件 {len(m.get('files', {}))} · 块 {len(m.get('chunks', []))} · 后端 {m.get('backend')} / {m.get('model') or '-'} · 维度 {m.get('dim')}")
+    print("status 分布（按块）:", dict(status))
+    print("最近构建:", m.get("updated"))
+
+
+def cmd_lint(args):
+    root, _, _ = require_root(args.root, args.index_dir)
+    exts = tuple(e.strip().lower() for e in args.ext.split(",") if e.strip())
+    files = scan_files(root, exts, follow_links=args.follow_links)
+    issues = []
+    titles, ids, link_targets = defaultdict(list), defaultdict(list), set()
+    today = date.today()
+
+    def add(level, rel, msg):
+        issues.append((level, f"[{level}] {rel}: {msg}"))
+
+    for rel in files:
+        with open(os.path.join(root, rel), "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        meta, body, _ = parse_front_matter(text)
+        in_inbox = rel.startswith("inbox/")
+        if not meta:
+            if not in_inbox:
+                add("INFO", rel, "缺少 front matter（建议补 title/status/updated）")
+        else:
+            for key in ("title", "status", "updated"):
+                if key not in meta:
+                    add("ERROR", rel, f"front matter 缺少必填字段 {key}")
+            status = meta.get("status", "")
+            if status and status not in VALID_STATUS:
+                add("ERROR", rel, f"status 非法值 {status}")
+            updated = str(meta.get("updated", ""))
+            try:
+                d = date.fromisoformat(updated)
+                if (today - d).days > 180 and status == "active":
+                    add("WARN", rel, f"active 但已 {(today - d).days} 天未更新")
+            except ValueError:
+                if updated:
+                    add("ERROR", rel, f"updated 非 YYYY-MM-DD 格式 ({updated})")
+        if meta.get("id"):
+            ids[meta["id"]].append(rel)
+        for line in body.splitlines():
+            hm = HEADING_RE.match(line)
+            if hm and len(hm.group(1)) == 1:
+                titles[hm.group(2).strip()].append(rel)
+            for target in WIKILINK_RE.findall(line):
+                link_targets.add((rel, target.strip()))
+
+    for v, paths in ids.items():
+        if len(paths) > 1:
+            add("ERROR", paths[0], f"重复 id {v}: {', '.join(paths)}")
+    for v, paths in titles.items():
+        if len(paths) > 1:
+            add("WARN", paths[0], f"重复 H1 {v}: {', '.join(paths)}")
+    stems = {os.path.splitext(p)[0].lower() for p in files}
+    basenames = {os.path.basename(p).lower() for p in files}
+    for rel, target in link_targets:
+        t = target.lower()
+        if t not in stems and t not in basenames and (t + ".md") not in basenames:
+            add("WARN", rel, f"[[{target}]] 断链")
+    inbox_cnt = sum(1 for p in files if p.startswith("inbox/"))
+    if inbox_cnt > 20:
+        add("INFO", "inbox/", f"堆积 {inbox_cnt} 篇，建议整理归类")
+
+    counts = Counter(lv for lv, _ in issues)
+    if not issues:
+        print(f"lint 通过：{len(files)} 个文件，无问题。")
+    else:
+        print(f"lint 发现 {len(issues)} 项（只读建议，不修改 raw）：ERROR {counts['ERROR']} · WARN {counts['WARN']} · INFO {counts['INFO']}")
+        for level, line in issues:
+            print("  " + line)
+    if counts["ERROR"]:
+        sys.exit(1)
+
+
+def cmd_watch(args):
+    root, base, _ = require_root(args.root, args.index_dir)
+    exts = tuple(e.strip().lower() for e in (args.ext or ",".join(DEFAULT_EXTS)).split(",") if e.strip())
+    print(f"监听 {root}", flush=True)
+    print(f"索引 {base} · 每 {args.interval}s 检查一次（Ctrl-C 退出）", flush=True)
+    sync_index(root, args.index_dir, verbose=True, ext=args.ext or None)
+    sys.stdout.flush()
+    last = file_signature(root, exts)
+    try:
+        while True:
+            time.sleep(args.interval)
+            sig = file_signature(root, exts)
+            if sig != last:
+                sync_index(root, args.index_dir, verbose=True, ext=args.ext or None)
+                sys.stdout.flush()
+                last = sig
+    except KeyboardInterrupt:
+        print("\n已停止监听", flush=True)
+
+
+def cmd_doctor(args):
+    print(f"kb {VERSION} · Python {sys.version.split()[0]}")
+    try:
+        import sentence_transformers  # noqa: F401
+        print("sentence-transformers: 已安装（可使用语义后端）")
+    except ImportError:
+        print("sentence-transformers: 未安装（哈希后端可用，零依赖）")
+    target = args.root or os.getcwd()
+    root, base, manifest = locate_root(os.path.abspath(os.path.expanduser(target)), args.index_dir)
+    if not root:
+        print("文档库: 未找到已初始化库（可运行 kb.py init <顶层目录>）")
+        return
+    lock = os.path.join(base, ".lock")
+    if os.path.exists(lock):
+        _reap_stale_lock(lock)
+        print("文件锁: 已清理残留锁" if not os.path.exists(lock) else "文件锁: 存在活动锁")
+    else:
+        print("文件锁: 正常")
+    s = sync_index(root, args.index_dir, verbose=False)
+    print(f"文档库: {root}")
+    print(f"索引: {base} · {s['files']} 文件 / {s['chunks']} 块 · 后端 {s['backend']} / {s['model'] or '-'}")
+    print(f"协议: {os.path.join(base, 'AGENTS.md')} {'存在' if os.path.exists(os.path.join(base, 'AGENTS.md')) else '缺失'}")
+    print("健康检查: 通过")
+
+
+def cmd_install(args):
+    target_dir = os.path.join(os.path.expanduser("~"), ".local", "bin")
+    os.makedirs(target_dir, exist_ok=True)
+    src = os.path.abspath(__file__)
+    if os.name == "nt":
+        dest = os.path.join(target_dir, "kb.cmd")
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write(f'@echo off\r\npython "{src}" %*\r\n')
+    else:
+        dest = os.path.join(target_dir, "kb")
+        if os.path.realpath(src) != os.path.realpath(dest):
+            shutil.copy2(src, dest)
+        os.chmod(dest, 0o755)
+    print(f"已安装：{dest}")
+    print(f"若终端找不到 kb，请将 {target_dir} 加入 PATH：export PATH=\"{target_dir}:$PATH\"")
+
+
+AGENTS_TEMPLATE = """# 文档库协议（轻量 llmwiki）v{version}
+
+> 本文件由 `kb.py init` 生成于独立索引目录，**不在 raw 事实源内**；agent 会话开始先读本文件。
+> raw 事实源：{root}
+> 派生索引：{index}
+
+## 三层约定
+
+| 层 | 位置 | 规则 |
+| --- | --- | --- |
+| raw | 事实源文件夹与 `.md` / `.txt` 等纯文本 | 唯一事实源；由人或经人 review 后修改，索引脚本只读不写 |
+| derived | 上述独立索引目录（`manifest.json` / `lex.json` / `vec.json`） | 由 `kb.py` 自动生成与增量同步，不手改、不备份、不在 raw 内 |
+| schema | 本文件 | 写作规范与问答协议 |
+
+不做 LLM 编译的 wiki 层：主题分类由目录树承载，资料由自己整理。
+
+## 工作流（自动增量 + 自动定位）
+
+```bash
+kb init <顶层目录>                       # 首次：外部建索引 + 生成本协议，raw 内零新增
+kb ask <任意目录> "问题" --status active  # 自动向上定位库根与目录作用域，混合检索
+kb ask . "问题" --json                   # Agent 结构化调用（推荐）
+kb topics <root>                         # 查看主题目录树
+kb lint <root>                           # 只读体检（分级）
+kb watch <root>                          # 可选常驻监听
+```
+
+- `ask` / `stats` 每次先按 sha256 指纹追平变更，未变文件与向量复用，无变更零写盘。
+- 在子目录执行 `kb ask . "问题"` 时，内核自动定位顶层库根，并把当前目录设为 `--path` 作用域；
+  可用 `--no-scope` 或 `--path /` 放宽到全库，或 `kb locate .` 查看解析结果。
+- `--status active` 默认语义为「排除 `deprecated`/`draft`，未标注视为有效」；严格匹配用 `--strict-status`。
+- `--index-dir` 或 `KB_INDEX_DIR` 覆盖索引位置；`KB_EMB_MODEL` 覆盖语义模型；换模型须 `build --reindex`。
+
+## 主题分类与写作规范
+
+- **目录即主题**：一级目录即主题，支持任意深度嵌套；不要另设 `category` 字段，避免双源漂移。
+- `tags` 只表达跨主题横向关联；`status` 控制生命周期；`heading_path` 与 `topic_path` 由路径自动推导。
+- front matter 可选，零元数据也能被索引与引用；正式文档建议补最小集：
+
+```markdown
+---
+title:  Japan visa
+summary: 单次旅游签证材料与流程
+tags: [签证, 旅行]
+status: active        # active | draft | deprecated
+owner: me
+updated: 2026-12-20
+---
+```
+
+- 一篇文档讲清一个主题，标题即问题，先结论后细节。
+- 过时内容不删，标 `status: deprecated` 并写明替代文档；`inbox/` 放速记，定期整理归类。
+
+## 问答协议（防幻觉）
+
+1. 会话开始读本文件；检索固定执行 `kb ask <当前目录> "问题" --status active --json`，不要临时写检索代码。
+2. 只基于 `hits` 中的片段作答；每个结论后标注 `[相对路径#L起始行]`。
+3. `empty=true` 或片段不足时回答「文档库中没有相关内容」，禁止推测或补全。
+4. 若会话已选定子目录作用域，先在该范围内检索；无结果时询问用户是否放宽到全库，并标注结果来自其他主题。
+5. 冲突裁决：`status=active` 优先 → `updated` 最新 → 有明确 `owner` 的优先。
+6. 不直接修改 raw 文件；只输出修改建议，由人 review 后手工入库。
+
+## 体检项
+
+`lint` 分级报告：ERROR（front matter 必填字段/字段非法/重复 id）、WARN（断链/重复 H1/过期）、
+INFO（正式目录缺 front matter/inbox 堆积）。只报告，不改写；`inbox/` 免 front matter 检查。
+"""
+
+
+def render_protocol(root, index):
+    return AGENTS_TEMPLATE.format(version=VERSION, root=root, index=index)
+
+
+# ------------------------------------------------------------------ CLI
+
+def main():
+    p = argparse.ArgumentParser(
+        prog="kb", description="轻量 llmwiki 混合检索内核（单文件、零侵入、自动同步）",
+        epilog="示例：kb init ~/Vault/Notebook  |  kb ask . \"高风险多久升级\" --json")
+    p.add_argument("--version", action="version", version=f"kb {VERSION}")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add_index_dir(q):
+        q.add_argument("--index-dir", default=None, help="独立索引目录（默认 ~/.cache/llmwiki/<库名-指纹>）")
+
+    i = sub.add_parser("init", help="首次：外部建索引 + 生成协议，raw 内零新增")
+    i.add_argument("root")
+    add_index_dir(i)
+    i.add_argument("--ext", default=None)
+    i.add_argument("--backend", choices=("auto", "hash", "st"), default="auto")
+    i.add_argument("--follow-links", action="store_true", help="跟随符号链接目录（带环检测）")
+    i.add_argument("--standalone", action="store_true", help="强制把该目录作为独立库，不向上定位")
+    i.set_defaults(func=cmd_init)
+
+    b = sub.add_parser("build", help="增量建索引（通常 ask 会自动完成）")
+    b.add_argument("root")
+    add_index_dir(b)
+    b.add_argument("--ext", default=",".join(DEFAULT_EXTS))
+    b.add_argument("--backend", choices=("auto", "hash", "st"), default="auto")
+    b.add_argument("--follow-links", action="store_true")
+    b.add_argument("--reindex", action="store_true", help="忽略指纹全量重建")
+    b.set_defaults(func=cmd_build)
+
+    a = sub.add_parser("ask", help="自动定位 + 自动同步 + 混合检索")
+    a.add_argument("root", help="顶层库根或任意子目录（传 . 即当前目录）")
+    a.add_argument("query")
+    add_index_dir(a)
+    a.add_argument("--topk", type=int, default=5)
+    a.add_argument("--status", default="active", help="默认排除 deprecated/draft，未标注视为有效")
+    a.add_argument("--strict-status", action="store_true", help="严格按 status 值匹配")
+    a.add_argument("--tag", default="")
+    a.add_argument("--path", default="", help="限定目录前缀（含递归子目录），覆盖自动作用域")
+    a.add_argument("--no-scope", action="store_true", help="关闭自动目录作用域，全库检索")
+    a.add_argument("--mode", choices=("hybrid", "lex", "sem"), default="hybrid")
+    a.add_argument("--snippet", type=int, default=220)
+    a.add_argument("--min-vec", type=float, default=None, help="语义余弦门槛，0 关闭")
+    a.add_argument("--explain", action="store_true", help="打印两路召回明细")
+    a.add_argument("--json", action="store_true", help="Agent 结构化输出")
+    a.add_argument("--no-sync", action="store_true", help="跳过自动增量同步")
+    a.add_argument("--verbose", action="store_true")
+    a.set_defaults(func=cmd_ask)
+
+    loc = sub.add_parser("locate", help="查看当前目录对应的库根、索引、协议与作用域")
+    loc.add_argument("root", nargs="?", default=".")
+    add_index_dir(loc)
+    loc.add_argument("--json", action="store_true")
+    loc.add_argument("--no-scope", action="store_true")
+    loc.add_argument("--path", default="")
+    loc.set_defaults(func=cmd_locate)
+
+    pr = sub.add_parser("protocol", help="打印协议正文（AGENTS.md）")
+    pr.add_argument("root", nargs="?", default=".")
+    add_index_dir(pr)
+    pr.set_defaults(func=cmd_protocol)
+
+    t = sub.add_parser("topics", help="查看主题目录树与文档数")
+    t.add_argument("root", nargs="?", default=".")
+    add_index_dir(t)
+    t.add_argument("--verbose", action="store_true")
+    t.set_defaults(func=cmd_topics)
+
+    l = sub.add_parser("lint", help="只读体检（ERROR / WARN / INFO 分级）")
+    l.add_argument("root", nargs="?", default=".")
+    add_index_dir(l)
+    l.add_argument("--ext", default=",".join(DEFAULT_EXTS))
+    l.add_argument("--follow-links", action="store_true")
+    l.set_defaults(func=cmd_lint)
+
+    s = sub.add_parser("stats", help="索引统计（自动同步）")
+    s.add_argument("root", nargs="?", default=".")
+    add_index_dir(s)
+    s.add_argument("--no-sync", action="store_true")
+    s.add_argument("--verbose", action="store_true")
+    s.set_defaults(func=cmd_stats)
+
+    w = sub.add_parser("watch", help="常驻监听 raw 变动并自动增量同步")
+    w.add_argument("root", nargs="?", default=".")
+    add_index_dir(w)
+    w.add_argument("--interval", type=float, default=3.0)
+    w.add_argument("--ext", default=None)
+    w.set_defaults(func=cmd_watch)
+
+    d = sub.add_parser("doctor", help="环境与索引自检")
+    d.add_argument("root", nargs="?", default=None)
+    add_index_dir(d)
+    d.set_defaults(func=cmd_doctor)
+
+    ins = sub.add_parser("install", help="安装为全局 kb 命令（~/.local/bin/kb）")
+    ins.set_defaults(func=cmd_install)
+
+    args = p.parse_args()
+    try:
+        args.func(args)
+    except (RuntimeError, OSError) as exc:
+        die(f"错误：{exc}")
+
+
+if __name__ == "__main__":
+    main()
