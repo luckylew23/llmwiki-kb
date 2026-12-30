@@ -26,10 +26,11 @@ import re
 import shutil
 import sys
 import time
+from array import array
 from collections import Counter, defaultdict
 from datetime import date, datetime
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 DEFAULT_EXTS = (".md", ".markdown", ".txt", ".text")
 DEFAULT_ST_MODEL = "BAAI/bge-small-zh-v1.5"
 DEFAULT_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章：{q}"
@@ -352,6 +353,67 @@ def save_json(path, data):
     os.replace(tmp, path)
 
 
+# ------------------------------------------------------------------ 向量二进制存储
+# 新格式：vec.json 只存元数据（backend/model/dim/algo/ids），浮点行走 vec.bin
+# （array('f') float32 行，与 ids 顺序对齐）；旧格式为内联 "vectors" 字典，读取时兼容，
+# 下次 build 自动迁移为二进制。
+
+def vec_bin_path(v_path):
+    return os.path.splitext(v_path)[0] + ".bin"
+
+
+def vec_store_read(v_path):
+    """返回 (meta, store)。store 为 ("dict", {id: vec})（旧格式）或
+    ("bin", ids, array('f'))（新格式），不可用时为 None。"""
+    meta = load_json(v_path, {})
+    if not meta:
+        return {}, None
+    if "vectors" in meta:
+        return meta, ("dict", meta["vectors"])
+    ids = meta.get("ids") or []
+    bp = vec_bin_path(v_path)
+    dim = meta.get("dim") or 0
+    if ids and dim and os.path.exists(bp):
+        arr = array("f")
+        with open(bp, "rb") as f:
+            arr.fromfile(f, dim * len(ids))
+        if len(arr) != dim * len(ids):
+            return meta, None
+        return meta, ("bin", ids, arr)
+    return meta, None
+
+
+def vec_store_write(v_path, backend, model, dim, algo, ids, get_vec):
+    """按 ids 顺序写 float32 行到 vec.bin（原子替换），元数据写 vec.json。"""
+    arr = array("f")
+    for i in ids:
+        arr.extend(get_vec(i))
+    bp = vec_bin_path(v_path)
+    os.makedirs(os.path.dirname(bp), exist_ok=True)
+    tmp = bp + ".tmp"
+    with open(tmp, "wb") as f:
+        arr.tofile(f)
+    os.replace(tmp, bp)
+    save_json(v_path, {"backend": backend, "model": model, "dim": dim,
+                       "algo": algo, "ids": ids})
+
+
+def vec_store_getter(store, dim):
+    """把 store 统一成 get(id) -> 向量序列 | None。"""
+    if not store:
+        return lambda i: None
+    if store[0] == "dict":
+        return store[1].get
+    _, ids, arr = store
+    rows = {i: r for r, i in enumerate(ids)}
+    mv = memoryview(arr)
+
+    def get(i):
+        r = rows.get(i)
+        return mv[r * dim:(r + 1) * dim] if r is not None else None
+    return get
+
+
 def locate_root(cwd, explicit=None):
     """从 cwd 逐级向上找已 init 的库根，返回 (root, index_dir, manifest)。"""
     if explicit:
@@ -464,13 +526,12 @@ def do_build(root, ext_str, backend_wanted, reindex=False, explicit=None,
 
     with index_lock(idx_dir):
         old_manifest = load_json(m_path, None) or {}
-        old_vec = load_json(v_path, {})
         old_files = old_manifest.get("files", {})
         old_chunks = old_manifest.get("chunks", [])
         old_cfg = old_manifest.get("config", {})
         backend, model = resolve_backend(backend_wanted)
         if reindex:
-            old_files, old_chunks, old_vec = {}, {}, {}
+            old_files, old_chunks = {}, {}
 
         current = scan_files(root, exts, follow_links=follow_links)
         current_set = set(current)
@@ -495,30 +556,36 @@ def do_build(root, ext_str, backend_wanted, reindex=False, explicit=None,
                 chunks.extend(file_chunks)
 
         algo = algo_version()
-        consistent = (old_vec.get("backend") == backend and old_vec.get("model") == model
-                      and old_vec.get("algo") == algo)
-        cache = old_vec.get("vectors", {}) if consistent else {}
-        valid_ids = {c["id"] for c in chunks}
-        cache = {k: v for k, v in cache.items() if k in valid_ids}
+        old_vec_meta, old_store = vec_store_read(v_path)
+        legacy_format = "vectors" in old_vec_meta
+        consistent = (old_vec_meta.get("backend") == backend
+                      and old_vec_meta.get("model") == model
+                      and old_vec_meta.get("algo") == algo)
+        if reindex or not consistent:
+            old_store = None
+        old_dim = old_vec_meta.get("dim") or 0
 
-        missing = [c for c in chunks if c["id"] not in cache]
+        old_get = vec_store_getter(old_store, old_dim)
+        missing = [c for c in chunks if old_get(c["id"]) is None]
+        new_vecs = {}
         if missing:
             dim = len(encode_texts(["维度探测"], backend, model)[0])
-            if cache and len(next(iter(cache.values()))) != dim:
-                cache, missing = {}, chunks
+            if old_store and old_dim and old_dim != dim:
+                old_store, missing = None, chunks  # 维度变化，全部重算
             for i in range(0, len(missing), 64):
                 batch = missing[i:i + 64]
                 vecs = encode_texts([search_text(c) for c in batch], backend, model)
                 for c, v in zip(batch, vecs):
-                    cache[c["id"]] = v
+                    new_vecs[c["id"]] = v
         else:
-            dim = len(next(iter(cache.values()))) if cache else (HASH_DIM if backend == "hash" else 0)
+            dim = old_dim or (HASH_DIM if backend == "hash" else 0)
 
         added = len(current_set - set(old_files))
         removed = len(set(old_files) - current_set)
         changed = len(current_set & set(old_files)) - reused
         cfg_changed = (old_cfg.get("follow_links", False) != follow_links)
-        dirty = bool(reindex or added or removed or changed or missing or cfg_changed or not old_manifest)
+        dirty = bool(reindex or added or removed or changed or missing
+                     or cfg_changed or legacy_format or not old_manifest)
         if dirty:
             lex = build_lex(chunks)
             save_json(m_path, {
@@ -530,8 +597,9 @@ def do_build(root, ext_str, backend_wanted, reindex=False, explicit=None,
                 "files": new_files, "chunks": chunks,
             })
             save_json(l_path, lex)
-            save_json(v_path, {"backend": backend, "model": model, "dim": dim,
-                               "algo": algo, "vectors": cache})
+            ids_out = [c["id"] for c in chunks]
+            vec_store_write(v_path, backend, model, dim, algo, ids_out,
+                            lambda i: new_vecs.get(i) if i in new_vecs else old_get(i))
 
     summary = {"files": len(current), "chunks": len(chunks), "added": added,
                "changed": changed, "removed": removed, "reused": reused,
@@ -669,6 +737,88 @@ def resolve_scope(root, given, args):
     return ""
 
 
+def load_index(root, explicit=None):
+    """把索引读进内存：manifest + lex + 向量访问器（vec.bin 经 memoryview 零拷贝）。"""
+    _, m_path, l_path, v_path, _ = index_paths(root, explicit)
+    manifest = load_json(m_path, None)
+    if not manifest:
+        return None
+    lex = load_json(l_path, {})
+    chunks = manifest["chunks"]
+    vec_meta, store = vec_store_read(v_path)
+    dim = vec_meta.get("dim") or 0
+    get = vec_store_getter(store, dim)
+    vecs = {i: get(c["id"]) for i, c in enumerate(chunks)}
+    return {"manifest": manifest, "lex": lex, "chunks": chunks, "vecs": vecs,
+            "backend": manifest.get("backend", "hash"), "model": manifest.get("model")}
+
+
+def query_index(index, query, topk=5, status="active", strict_status=False,
+                tag="", scope="", mode="hybrid", min_vec=None):
+    """对已加载索引执行一次混合检索，返回结构化结果（不含 version/root/synced）。"""
+    chunks, lex, vecs = index["chunks"], index["lex"], index["vecs"]
+    backend = index["backend"]
+
+    allowed = set()
+    for i, c in enumerate(chunks):
+        meta = c.get("meta", {})
+        if not status_allowed(meta, status, strict_status):
+            continue
+        if tag and tag not in as_list(meta.get("tags", [])):
+            continue
+        if not path_allowed(c["path"], scope):
+            continue
+        allowed.add(i)
+
+    pool = max(topk * 4, 20)
+    lex_ranked, vec_ranked = [], []
+    if mode in ("hybrid", "lex"):
+        lex_ranked = bm25_rank(lex, tokenize(query), allowed, pool)
+    if mode in ("hybrid", "sem"):
+        qvec = encode_texts([query], backend, index["model"], is_query=True)[0]
+        vec_ranked = vec_rank(vecs, qvec, allowed, pool)
+
+    # hash 向量是词面随机投影、碰撞噪声大，hybrid 下给语义分支降权，让 BM25 真正兜底；
+    # st 真语义后端保持等权。
+    vec_weight = 1.0 if backend == "st" else HASH_VEC_WEIGHT
+    ranked = (lex_ranked if mode == "lex" else vec_ranked if mode == "sem"
+              else rrf_fuse(lex_ranked, vec_ranked, vec_weight=vec_weight))
+    lex_rank_map = {i: r for r, (i, _) in enumerate(lex_ranked, 1)}
+    vec_rank_map = {i: r for r, (i, _) in enumerate(vec_ranked, 1)}
+
+    if min_vec is None:
+        min_vec = 0.08 if backend == "hash" else 0.30
+    empty = False
+    # 语义门槛只在纯 sem 模式生效；hybrid 下不得否决 BM25 兜底结果
+    if mode == "sem" and vec_ranked and min_vec > 0 and vec_ranked[0][1] < min_vec:
+        empty = True
+    if backend == "hash" and ranked:
+        # 守门：top3 中最佳命中的查询词覆盖率须达标（短查询至少 2 个 token），
+        # 避免「高风险多久升级」只命中一半却放行
+        qtok = set(tokenize(query))
+        need = max(2, math.ceil(len(qtok) * 0.4)) if len(qtok) > 2 else min(2, len(qtok))
+        best_hits = max(len(qtok & set(tokenize(search_text(chunks[i])))) for i, _ in ranked[:3])
+        if best_hits < need:
+            empty = True
+    if not ranked:
+        empty = True
+
+    hits = []
+    if not empty:
+        for rank, (i, score) in enumerate(ranked[:topk], 1):
+            c = chunks[i]
+            hits.append({
+                "rank": rank, "path": c["path"], "line_start": c["line_start"],
+                "line_end": c["line_end"], "heading_path": c["heading_path"],
+                "topic_path": c["topic_path"], "text": c["text"],
+                "score": round(score, 6),
+                "bm25_rank": lex_rank_map.get(i), "vec_rank": vec_rank_map.get(i),
+                "citation": f"[{c['path']}#L{c['line_start']}]",
+            })
+    return {"empty": empty, "hits": hits, "backend": backend,
+            "lex_ranked": lex_ranked, "vec_ranked": vec_ranked}
+
+
 def cmd_ask(args):
     given = os.path.abspath(os.path.expanduser(args.root))
     root, base, _ = locate_root(given, args.index_dir)
@@ -681,84 +831,24 @@ def cmd_ask(args):
         sync = {"dirty": False}
     else:
         sync = sync_index(root, args.index_dir, verbose=(args.verbose and not args.json))
-    _, m_path, l_path, v_path, _ = index_paths(root, args.index_dir)
-    manifest = load_json(m_path, None)
-    if not manifest:
+    index = load_index(root, args.index_dir)
+    if not index:
         die("索引构建失败，请运行：kb.py build " + root)
-    lex = load_json(l_path, {})
-    raw_vecs = load_json(v_path, {}).get("vectors", {})
-    chunks = manifest["chunks"]
-    vecs = {i: raw_vecs.get(c["id"]) for i, c in enumerate(chunks)}
     scope = resolve_scope(root, given, args)
-
-    allowed = set()
-    for i, c in enumerate(chunks):
-        meta = c.get("meta", {})
-        if not status_allowed(meta, args.status, args.strict_status):
-            continue
-        if args.tag and args.tag not in as_list(meta.get("tags", [])):
-            continue
-        if not path_allowed(c["path"], scope):
-            continue
-        allowed.add(i)
-
-    pool = max(args.topk * 4, 20)
-    lex_ranked, vec_ranked = [], []
-    if args.mode in ("hybrid", "lex"):
-        lex_ranked = bm25_rank(lex, tokenize(args.query), allowed, pool)
-    if args.mode in ("hybrid", "sem"):
-        qvec = encode_texts([args.query], manifest.get("backend", "hash"),
-                            manifest.get("model"), is_query=True)[0]
-        vec_ranked = vec_rank(vecs, qvec, allowed, pool)
+    result = query_index(index, args.query, topk=args.topk, status=args.status,
+                         strict_status=args.strict_status, tag=args.tag,
+                         scope=scope, mode=args.mode, min_vec=args.min_vec)
+    empty, hits, backend = result["empty"], result["hits"], result["backend"]
+    chunks = index["chunks"]
 
     if args.explain and not args.json:
         print("[词法 BM25 top5]")
-        for i, s in lex_ranked[:5]:
+        for i, s in result["lex_ranked"][:5]:
             print(f"  {s:7.3f}  [{chunks[i]['path']}#L{chunks[i]['line_start']}] {chunks[i]['heading_path']}")
         print("[语义 top5]")
-        for i, s in vec_ranked[:5]:
+        for i, s in result["vec_ranked"][:5]:
             print(f"  {s:7.3f}  [{chunks[i]['path']}#L{chunks[i]['line_start']}] {chunks[i]['heading_path']}")
         print()
-
-    backend = manifest.get("backend", "hash")
-    # hash 向量是词面随机投影、碰撞噪声大，hybrid 下给语义分支降权，让 BM25 真正兜底；
-    # st 真语义后端保持等权。
-    vec_weight = 1.0 if backend == "st" else HASH_VEC_WEIGHT
-    ranked = (lex_ranked if args.mode == "lex" else vec_ranked if args.mode == "sem"
-              else rrf_fuse(lex_ranked, vec_ranked, vec_weight=vec_weight))
-    lex_rank_map = {i: r for r, (i, _) in enumerate(lex_ranked, 1)}
-    vec_rank_map = {i: r for r, (i, _) in enumerate(vec_ranked, 1)}
-
-    min_vec = args.min_vec
-    if min_vec is None:
-        min_vec = 0.08 if backend == "hash" else 0.30
-    empty = False
-    # 语义门槛只在纯 sem 模式生效；hybrid 下不得否决 BM25 兜底结果
-    if args.mode == "sem" and vec_ranked and min_vec > 0 and vec_ranked[0][1] < min_vec:
-        empty = True
-    if backend == "hash" and ranked:
-        # 守门：top3 中最佳命中的查询词覆盖率须达标（短查询至少 2 个 token），
-        # 避免「高风险多久升级」只命中一半却放行
-        qtok = set(tokenize(args.query))
-        need = max(2, math.ceil(len(qtok) * 0.4)) if len(qtok) > 2 else min(2, len(qtok))
-        best_hits = max(len(qtok & set(tokenize(search_text(chunks[i])))) for i, _ in ranked[:3])
-        if best_hits < need:
-            empty = True
-    if not ranked:
-        empty = True
-
-    hits = []
-    if not empty:
-        for rank, (i, score) in enumerate(ranked[:args.topk], 1):
-            c = chunks[i]
-            hits.append({
-                "rank": rank, "path": c["path"], "line_start": c["line_start"],
-                "line_end": c["line_end"], "heading_path": c["heading_path"],
-                "topic_path": c["topic_path"], "text": c["text"],
-                "score": round(score, 6),
-                "bm25_rank": lex_rank_map.get(i), "vec_rank": vec_rank_map.get(i),
-                "citation": f"[{c['path']}#L{c['line_start']}]",
-            })
 
     if args.json:
         print(json.dumps({
@@ -785,6 +875,79 @@ def cmd_ask(args):
         if len(snippet) > args.snippet:
             snippet = snippet[:args.snippet] + "…"
         print(f"   {snippet}")
+
+
+def cmd_serve(args):
+    """极简 HTTP 入口（标准库）：启动时同步并加载索引一次，之后请求零同步。"""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import urlparse, parse_qs
+
+    root, _, _ = require_root(args.root, args.index_dir)
+    sync_index(root, args.index_dir, verbose=False)
+    state = {"index": load_index(root, args.index_dir)}
+    if not state["index"]:
+        die("索引构建失败，请运行：kb.py build " + root)
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, payload, code=200):
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            qs = parse_qs(u.query)
+            if u.path == "/health":
+                self._send({"ok": True, "version": VERSION, "root": root})
+                return
+            if u.path == "/reload":
+                sync_index(root, args.index_dir, verbose=False)
+                state["index"] = load_index(root, args.index_dir)
+                self._send({"ok": True, "chunks": len(state["index"]["chunks"])})
+                return
+            if u.path == "/stats":
+                m = state["index"]["manifest"]
+                self._send({"version": VERSION, "root": root,
+                            "files": len(m.get("files", {})),
+                            "chunks": len(m.get("chunks", [])),
+                            "backend": m.get("backend"), "model": m.get("model"),
+                            "dim": m.get("dim"), "updated": m.get("updated")})
+                return
+            if u.path == "/ask":
+                q = (qs.get("q") or [""])[0]
+                if not q:
+                    self._send({"error": "missing query param q"}, 400)
+                    return
+                try:
+                    topk = int((qs.get("topk") or ["5"])[0])
+                except ValueError:
+                    topk = 5
+                result = query_index(
+                    state["index"], q, topk=topk,
+                    status=(qs.get("status") or ["active"])[0],
+                    tag=(qs.get("tag") or [""])[0],
+                    scope=(qs.get("path") or [""])[0],
+                    mode=(qs.get("mode") or ["hybrid"])[0])
+                result.pop("lex_ranked", None)
+                result.pop("vec_ranked", None)
+                self._send({"version": VERSION, "query": q, "root": root, **result})
+                return
+            self._send({"error": "not found",
+                        "routes": ["/ask?q=...", "/stats", "/reload", "/health"]}, 404)
+
+        def log_message(self, fmt, *a):
+            print(f"[serve] {self.address_string()} {fmt % a}", flush=True)
+
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"kb serve http://{args.host}:{args.port} · 库 {root}", flush=True)
+    print("路由：GET /ask?q=问题&topk=5&mode=hybrid · /stats · /reload · /health（Ctrl-C 退出）", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止服务", flush=True)
 
 
 # ------------------------------------------------------------------ 命令实现
@@ -967,13 +1130,20 @@ def cmd_lint(args):
     if inbox_cnt > 20:
         add("INFO", "inbox/", f"堆积 {inbox_cnt} 篇，建议整理归类")
 
+    min_level = {"ERROR": 0, "WARN": 1, "INFO": 2}[args.level]
+    rank = {"ERROR": 0, "WARN": 1, "INFO": 2}
+    shown = [(lv, line) for lv, line in issues if rank[lv] <= min_level]
     counts = Counter(lv for lv, _ in issues)
     if not issues:
         print(f"lint 通过：{len(files)} 个文件，无问题。")
     else:
         print(f"lint 发现 {len(issues)} 项（只读建议，不修改 raw）：ERROR {counts['ERROR']} · WARN {counts['WARN']} · INFO {counts['INFO']}")
-        for level, line in issues:
+        if len(shown) < len(issues):
+            print(f"  （--level {args.level}：已隐藏 {len(issues) - len(shown)} 项更低级别）")
+        for level, line in shown[:args.limit]:
             print("  " + line)
+        if len(shown) > args.limit:
+            print(f"  … 其余 {len(shown) - args.limit} 项已省略（--limit 调整）")
     if counts["ERROR"]:
         sys.exit(1)
 
@@ -1034,7 +1204,12 @@ def cmd_install(args):
     else:
         dest = os.path.join(target_dir, "kb")
         if os.path.realpath(src) != os.path.realpath(dest):
-            shutil.copy2(src, dest)
+            if os.path.lexists(dest):
+                os.remove(dest)
+            try:
+                os.symlink(src, dest)  # 软链：仓库更新即生效，无需重装
+            except OSError:
+                shutil.copy2(src, dest)
         os.chmod(dest, 0o755)
     print(f"已安装：{dest}")
     print(f"若终端找不到 kb，请将 {target_dir} 加入 PATH：export PATH=\"{target_dir}:$PATH\"")
@@ -1188,7 +1363,17 @@ def main():
     add_index_dir(l)
     l.add_argument("--ext", default=",".join(DEFAULT_EXTS))
     l.add_argument("--follow-links", action="store_true")
+    l.add_argument("--level", choices=("ERROR", "WARN", "INFO"), default="INFO",
+                   help="最低显示级别：WARN 会隐藏 INFO 噪音")
+    l.add_argument("--limit", type=int, default=100, help="最多打印条数")
     l.set_defaults(func=cmd_lint)
+
+    sv = sub.add_parser("serve", help="极简 HTTP 服务（标准库）：/ask /stats /reload /health")
+    sv.add_argument("root", nargs="?", default=".")
+    add_index_dir(sv)
+    sv.add_argument("--host", default="127.0.0.1")
+    sv.add_argument("--port", type=int, default=8399)
+    sv.set_defaults(func=cmd_serve)
 
     s = sub.add_parser("stats", help="索引统计（自动同步）")
     s.add_argument("root", nargs="?", default=".")

@@ -44,7 +44,8 @@ flowchart LR
 ~/.cache/llmwiki/<库名-绝对路径指纹>/       # --index-dir / KB_INDEX_DIR 可覆盖
   manifest.json    文件 sha256 / front matter / 块表 / 构建配置
   lex.json         BM25 倒排 + 中英 bigram 词频
-  vec.json         按块 ID（含内容指纹）缓存的向量 + algo 算法指纹
+  vec.json         向量元数据（backend/model/dim/algo 指纹 + 块 ID 顺序表）
+  vec.bin          float32 向量行（array('f') 二进制，与 vec.json 的 ids 对齐，读取零解析）
   AGENTS.md        写作规范与问答协议
 ```
 
@@ -84,7 +85,8 @@ flowchart LR
 
 - 默认档是**词面检索**，不是语义检索；中文 bigram 词典、1024 维哈希存在碰撞（本库实测词表 90774 token / 1024 维）。
 - 全库线性扫描：检索为 O(N·dim) 纯 Python，无 ANN 索引、无量化、无重排；随文件数线性劣化。
-- 无评测基准、无 MCP/HTTP 服务入口；Agent 通过 subprocess 调用 CLI。
+- 无 ANN 索引；`vec.bin` 为定长 float32 行，天然可按偏移 mmap，尚未做。
+- Agent 可通过 subprocess 调用 CLI，或 `kb serve` 起的本地 HTTP 入口。
 
 ---
 
@@ -156,7 +158,7 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 ### 多库 / 重装 / 升级
 
 - 每个 raw 库按绝对路径的 sha256 指纹独立隔离，互不干扰。
-- `install` 是**复制** `kb.py` 到 `~/.local/bin/kb`；仓库代码更新后需重新 `python3 kb.py install`。
+- `install` 是**软链** `~/.local/bin/kb` → 仓库 `kb.py`（v0.2.0 起；软链失败时回退复制），仓库代码更新即生效，无需重装。
 - 索引是纯派生层，可随时删除并 `kb init` 重建；换模型或全量重建用 `kb build <root> --reindex`。
 
 ---
@@ -172,12 +174,13 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 | `kb locate <目录> [--json]` | 查看解析出的库根、索引目录、协议路径与作用域 |
 | `kb protocol <目录>` | 打印协议全文 |
 | `kb topics <目录>` | 查看主题目录树与各主题文档数 |
-| `kb lint <目录>` | 只读体检，ERROR / WARN / INFO 分级 |
+| `kb lint <目录> [--level WARN] [--limit 100]` | 只读体检，分级 + 噪音过滤 |
 | `kb stats <目录>` | 索引统计（自动同步） |
 | `kb build <目录> [--reindex] [--backend auto\|hash\|st]` | 手动重建或切换语义后端 |
 | `kb watch <目录> [--interval 3]` | 可选常驻监听 |
 | `kb doctor <目录>` | 环境与索引自检 |
-| `kb install` | 安装为全局 `kb` 命令 |
+| `kb serve <目录> [--port 8399]` | 本地 HTTP 入口：`/ask` `/stats` `/reload` `/health` |
+| `kb install` | 安装为全局 `kb` 命令（软链，仓库更新即生效） |
 
 ### `ask` 参数
 
@@ -200,7 +203,7 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 
 ```json
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "query": "代理认证",
   "root": "/Users/admin/Vault/Notebook",
   "scope": "",
@@ -272,8 +275,8 @@ updated: 2026-12-20
 
 其他 agent 的发现路径：库根指针（自动）→ 宿主级注入（跨 cwd 兜底）→ 显式 `kb protocol <root>` / `kb locate <root> --json`（已知 `kb` 命令时）。`AGENTS.md` 会被 Obsidian 显示为笔记、被 github-sync 同步到其他机器（clone 后自动可发现，属净收益）。Claude Code 可在库根软链 `CLAUDE.md` → `AGENTS.md`（同样已在排除名单）。
 
-**Q：为什么每次问要 5 秒左右，怎么优化？**
-当前 337 文件 / 12896 块实测 5.2–5.4s，分解：`sync_index` 全量 sha256 扫描 2.35s、反序列化三个 JSON（约 95MB）2.02s、纯 Python 向量点积 0.5s。短期用 `--no-sync` 或 `--mode lex`；中期把 `vec.json` 换成标准库 `array('f')` 二进制 / sqlite3 并做索引内存映射，可去掉大头。文件数上万会线性劣化，不适合大规模库。
+**Q：每次问要多久？**
+v0.2.0 起向量改存 `vec.bin`（float32 二进制行 + memoryview 零拷贝读取），337 文件 / 12910 块实测单次 `ask` 从 4.7s 降到约 1.0s。剩余开销主要是 `sync_index` 全量 sha256 扫描与 manifest/lex 两个 JSON 的反序列化；批量或只读场景可用 `--no-sync`，或常驻 `kb serve`（启动时加载一次，之后每请求零同步）。文件数上万仍会线性劣化，不适合大规模库。
 
 **Q：`--no-sync` 怎么用？**
 已接线。索引已存在时跳过自动同步，省去全库 sha256 扫描（约 2.35s）；代价是新改/新增文档不会被检索到。批量查询或只读场景用 `kb ask <root> "问题" --no-sync --json`，随后跑一次不带该参数的 `ask` 或 `kb build` 追平。`stats` 同样支持。
@@ -325,11 +328,11 @@ v0.1.0 起守门改为「top3 最佳命中的查询词覆盖率 ≥ max(2, ⌈40
 **P1 有效性**
 4. ~~hash 后端下 RRF 两路等权，语义分支常为噪声~~ **已修（v0.1.0）**：hash 后端 vec 分支 RRF 降权 0.3（`HASH_VEC_WEIGHT`），st 真语义后端保持等权；实测「代理认证」hybrid top3 恢复为 BM25 #1/#2/#3，不再被 vec 噪声顶替。
 5. ~~守门太粗，存在假阳性~~ **已修（v0.1.0）**：守门改查询词覆盖率（top3 最佳命中须覆盖 ≥ max(2, ⌈40%⌉) 个查询 token）；注意闸门是整体放行，top-k 内仍可能有低质片段，根治需重排（见下）。
-6. 建 20–30 条 query→期望 citation 回归基准，固定跑 recall@5 / MRR / 拒答正确率。
-7. 索引改二进制 / sqlite3 存储，去掉 2s 反序列化；保持零依赖。
+6. ~~建回归基准~~ **已修（v0.2.0）**：`tests/regression.py` 24 条用例（18 命中 / 6 拒答守门），合成夹具库固定跑 recall@5 / MRR / 拒答正确率，阈值不达标退出码 1。
+7. ~~索引改二进制存储~~ **已修（v0.2.0）**：`vec.json` 内联浮点改 `vec.bin`（标准库 `array('f')` 定长行），读取 memoryview 零拷贝；旧格式自动迁移，单次 ask 4.7s → 1.0s。manifest/lex 仍为 JSON（约 19MB），是下一步优化对象。
 
 **P2 易用性**
-8. ~~AGENTS.md 可发现性~~ 已解决（`--agent-entry` + `SKIP_FILES` + 宿主级注入，见 FAQ）；剩余：`install` 改软链、增量写盘、MCP/HTTP 入口、status/updated 落地与 lint 噪音治理。
+8. ~~AGENTS.md 可发现性~~ 已解决（`--agent-entry` + `SKIP_FILES` + 宿主级注入，见 FAQ）。v0.2.0 继续落地：~~`install` 改软链~~ 已改；~~HTTP 入口~~ 已加 `kb serve`（`/ask` `/stats` `/reload` `/health`）；~~lint 噪音治理~~ 已加 `--level`/`--limit`；剩余：manifest/lex 增量写盘、MCP 协议入口、status/updated 元数据普及。
 
 ---
 
