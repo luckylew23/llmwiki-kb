@@ -29,13 +29,14 @@ import time
 from collections import Counter, defaultdict
 from datetime import date, datetime
 
-VERSION = "5.0.0"
+VERSION = "0.1.0"
 DEFAULT_EXTS = (".md", ".markdown", ".txt", ".text")
 DEFAULT_ST_MODEL = "BAAI/bge-small-zh-v1.5"
 DEFAULT_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章：{q}"
 HASH_DIM = 1024
 MAX_CHUNK_CHARS = 1000
 RRF_K = 60
+HASH_VEC_WEIGHT = 0.3
 TOPIC_BOOST = 1.6
 SKIP_DIRS = {".git", ".obsidian", ".trash", "node_modules", "__pycache__", ".llmwiki"}
 VALID_STATUS = {"active", "draft", "deprecated"}
@@ -624,12 +625,13 @@ def vec_rank(vecs, qvec, allowed, topn):
     return sorted(scores, key=lambda x: -x[1])[:topn]
 
 
-def rrf_fuse(lex_ranked, vec_ranked, k=RRF_K):
+def rrf_fuse(lex_ranked, vec_ranked, k=RRF_K, vec_weight=1.0):
+    """RRF 融合；vec_weight<1 用于 hash 后端给噪声较大的语义分支降权（BM25 兜底）。"""
     scores = defaultdict(float)
     for rank, (i, _) in enumerate(lex_ranked, 1):
         scores[i] += 1.0 / (k + rank)
     for rank, (i, _) in enumerate(vec_ranked, 1):
-        scores[i] += 1.0 / (k + rank)
+        scores[i] += vec_weight / (k + rank)
     return sorted(scores.items(), key=lambda x: -x[1])
 
 
@@ -718,21 +720,27 @@ def cmd_ask(args):
             print(f"  {s:7.3f}  [{chunks[i]['path']}#L{chunks[i]['line_start']}] {chunks[i]['heading_path']}")
         print()
 
+    backend = manifest.get("backend", "hash")
+    # hash 向量是词面随机投影、碰撞噪声大，hybrid 下给语义分支降权，让 BM25 真正兜底；
+    # st 真语义后端保持等权。
+    vec_weight = 1.0 if backend == "st" else HASH_VEC_WEIGHT
     ranked = (lex_ranked if args.mode == "lex" else vec_ranked if args.mode == "sem"
-              else rrf_fuse(lex_ranked, vec_ranked))
+              else rrf_fuse(lex_ranked, vec_ranked, vec_weight=vec_weight))
     lex_rank_map = {i: r for r, (i, _) in enumerate(lex_ranked, 1)}
     vec_rank_map = {i: r for r, (i, _) in enumerate(vec_ranked, 1)}
 
-    backend = manifest.get("backend", "hash")
     min_vec = args.min_vec
     if min_vec is None:
         min_vec = 0.08 if backend == "hash" else 0.30
     empty = False
-    if args.mode in ("hybrid", "sem") and vec_ranked and min_vec > 0 and vec_ranked[0][1] < min_vec:
+    # 语义门槛只在纯 sem 模式生效；hybrid 下不得否决 BM25 兜底结果
+    if args.mode == "sem" and vec_ranked and min_vec > 0 and vec_ranked[0][1] < min_vec:
         empty = True
     if backend == "hash" and ranked:
+        # 守门：top3 中最佳命中的查询词覆盖率须达标（短查询至少 2 个 token），
+        # 避免「高风险多久升级」只命中一半却放行
         qtok = set(tokenize(args.query))
-        need = min(2, len(qtok))
+        need = max(2, math.ceil(len(qtok) * 0.4)) if len(qtok) > 2 else min(2, len(qtok))
         best_hits = max(len(qtok & set(tokenize(search_text(chunks[i])))) for i, _ in ranked[:3])
         if best_hits < need:
             empty = True

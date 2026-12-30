@@ -200,7 +200,7 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 
 ```json
 {
-  "version": "5.0.0",
+  "version": "0.1.0",
   "query": "代理认证",
   "root": "/Users/admin/Vault/Notebook",
   "scope": "",
@@ -279,10 +279,10 @@ updated: 2026-12-20
 已接线。索引已存在时跳过自动同步，省去全库 sha256 扫描（约 2.35s）；代价是新改/新增文档不会被检索到。批量查询或只读场景用 `kb ask <root> "问题" --no-sync --json`，随后跑一次不带该参数的 `ask` 或 `kb build` 追平。`stats` 同样支持。
 
 **Q：明明文档里有，为什么 `empty=true`？**
-已知原因：`min_vec` 语义门槛在 hybrid 下会一票否决 BM25 结果（P0 未修，见「已知限制」）。临时排查：`--explain` 看两路召回、`--mode lex` 验证词法命中、`--min-vec 0` 关闭门槛。
+已知原因：v0.1.0 起 `min_vec` 门槛只在 `--mode sem` 生效，hybrid 不再被语义分支否决；仍出现 `empty=true` 多为守门（查询词覆盖率不达标）所致。临时排查：`--explain` 看两路召回、`--mode lex` 验证词法命中、`--min-vec 0` 关闭门槛。
 
 **Q：`empty=false` 但结果跑题？**
-守门用「查询 bigram 交集 ≥2」判定，颗粒较粗；实测「高风险多久升级」会返回只含「高风险」的片段。建议人工核对 `hits` 的 `text` 与 `bm25_rank`，或用 `--mode lex` + `--explain` 复核；后续版本改为 BM25 分数阈值 + 查询词覆盖率。
+v0.1.0 起守门改为「top3 最佳命中的查询词覆盖率 ≥ max(2, ⌈40%⌉)」，「高风险多久升级」类只命中一半的查询会被拒答。但守门是整体闸门不是逐条过滤：闸门放行后，top-k 内仍可能混入只靠常见词（如「怎么办」）上榜的片段。建议人工核对 `hits` 的 `text` 与 `bm25_rank`，或用 `--mode lex` + `--explain` 复核。
 
 **Q：哈希向量能理解同义词/口语改写吗？**
 不能。它是词面分布的随机投影（1024 维，本库词表 90774 token，负载因子 88.6，碰撞高），实测口语改写查询会把无关片段拉进 top3。要语义召回请 `pip install sentence-transformers && kb build <root> --reindex`。
@@ -319,12 +319,12 @@ updated: 2026-12-20
 
 **P0 正确性**
 1. ~~向量缓存键为「路径#行号」，内容变而行号不变时复用旧向量~~ **已修**：块 ID 改为 `路径#起始行#内容指纹`，`vec.json` 增加 `algo` 算法指纹自动失效缓存；`/tmp/kb_cache_test.py` 30/30 验证（正文改行号不变时向量与新正文重编码余弦 1.0）。
-2. `min_vec` 门槛在 hybrid 下能否决 BM25 结果，与「BM25 兜底」目标冲突；改为两路皆空才 `empty`。**仍未修**。
+2. ~~`min_vec` 门槛在 hybrid 下能否决 BM25 结果~~ **已修（v0.1.0）**：门槛只在 `--mode sem` 生效，hybrid 下 BM25 兜底结果不再被语义分支否决。
 3. ~~`--no-sync` 未接线~~ **已修**：`cmd_ask` 按参数跳过 `sync_index`，索引不存在时给出原有报错。
 
 **P1 有效性**
-4. hash 后端下 RRF 两路等权，语义分支常为噪声（实测 hybrid 有时劣于纯 lex）；按后端给 vec 分支降权或按词面覆盖率重排。
-5. 守门太粗，存在假阳性；改 BM25 分数阈值 + 查询词覆盖率。
+4. ~~hash 后端下 RRF 两路等权，语义分支常为噪声~~ **已修（v0.1.0）**：hash 后端 vec 分支 RRF 降权 0.3（`HASH_VEC_WEIGHT`），st 真语义后端保持等权；实测「代理认证」hybrid top3 恢复为 BM25 #1/#2/#3，不再被 vec 噪声顶替。
+5. ~~守门太粗，存在假阳性~~ **已修（v0.1.0）**：守门改查询词覆盖率（top3 最佳命中须覆盖 ≥ max(2, ⌈40%⌉) 个查询 token）；注意闸门是整体放行，top-k 内仍可能有低质片段，根治需重排（见下）。
 6. 建 20–30 条 query→期望 citation 回归基准，固定跑 recall@5 / MRR / 拒答正确率。
 7. 索引改二进制 / sqlite3 存储，去掉 2s 反序列化；保持零依赖。
 
