@@ -345,15 +345,17 @@ def require_root(target, explicit=None):
 
 @contextlib.contextmanager
 def index_lock(base, timeout=30.0):
-    """跨平台单写者文件锁；残留锁（进程已退出）自动回收。"""
+    """跨平台单写者文件锁（单文件 O_EXCL）；残留锁（进程已退出）自动回收。"""
     os.makedirs(base, exist_ok=True)
-    lock = os.path.join(base, ".lock")
+    lock = os.path.join(base, ".index.lock")
     deadline = time.time() + timeout
     while True:
         try:
-            os.mkdir(lock)
-            with open(os.path.join(lock, "owner"), "w", encoding="utf-8") as f:
-                f.write(str(os.getpid()))
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            try:
+                os.write(fd, str(os.getpid()).encode("ascii"))
+            finally:
+                os.close(fd)
             break
         except FileExistsError:
             _reap_stale_lock(lock)
@@ -364,27 +366,21 @@ def index_lock(base, timeout=30.0):
         yield
     finally:
         try:
-            owner = os.path.join(lock, "owner")
-            if os.path.exists(owner):
-                os.remove(owner)
-            os.rmdir(lock)
+            os.remove(lock)
         except OSError:
             pass
 
 
 def _reap_stale_lock(lock):
-    owner = os.path.join(lock, "owner")
     try:
-        with open(owner, "r", encoding="utf-8") as f:
+        with open(lock, "r", encoding="utf-8") as f:
             pid = int(f.read().strip())
         os.kill(pid, 0)
         return
     except (OSError, ValueError):
         pass
     try:
-        if os.path.exists(owner):
-            os.remove(owner)
-        os.rmdir(lock)
+        os.remove(lock)
     except OSError:
         pass
 
@@ -937,7 +933,7 @@ def cmd_doctor(args):
     if not root:
         print("文档库: 未找到已初始化库（可运行 kb.py init <顶层目录>）")
         return
-    lock = os.path.join(base, ".lock")
+    lock = os.path.join(base, ".index.lock")
     if os.path.exists(lock):
         _reap_stale_lock(lock)
         print("文件锁: 已清理残留锁" if not os.path.exists(lock) else "文件锁: 存在活动锁")
