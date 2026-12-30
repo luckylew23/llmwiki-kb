@@ -28,3 +28,30 @@
 - **lint 有 ERROR 时按设计 `sys.exit(1)`**（本库 539 项：ERROR 327 / WARN 39 / INFO 173，来自已有文档缺 front matter 字段），不是回归；测试按「输出分级报告」判定可用。
 - 副作用记录：评估报告写在 `~/Vault/Notebook/artifacts/` 会被 kb 自动索引，实测已成为「代理认证」查询 top1；如需排除，把 `artifacts` 加入 `SKIP_DIRS` 或给文档加 `status: draft`。
 
+## AGENTS.md 发现机制落地（2026-12-30，用户选「开关 + 生成指针」）
+- 矛盾：「raw 零侵入」与「agent 从 cwd 向上找 AGENTS.md 自动发现」冲突；协议全文放索引目录，打开知识库的 agent 找不到。
+- 三层：派生层协议全文（`kb protocol` 读）→ 库根 `AGENTS.md` 指针（3–5 行命令入口）→ 宿主级注入（用户级 MEMORY.md、`~/.claude/CLAUDE.md`）。
+- 代码：`kb.py` 加 `SKIP_FILES={"AGENTS.md","CLAUDE.md","GEMINI.md"}`，`scan_files` 与 `file_signature` 均排除；新增 `AGENTS_ENTRY` 模板与 `write_agent_entry()`（幂等、遇到手工 AGENTS.md 跳过不覆盖）；`kb init --agent-entry` 开关默认关闭，已初始化库执行时只刷新指针、不重建索引。
+- 顺带修上游小问题：`cmd_init` 的 `locate_root(given)` 未传 `--index-dir`，导致显式索引目录时误判为「未初始化」并走完整 init；已改为 `locate_root(given, args.index_dir)`。
+- 验证：`/tmp/kb_entry_test.py` 15/15（含真实库生成指针后 sync 文件数 12910 不变、指针不被索引、doctor 健康），`/tmp/kb_smoke.py` 回归 16/16。
+- 已在 `~/Vault/Notebook/AGENTS.md` 生成指针（用户确认后）；`~/.codex` 目录不存在，未创建 Codex 用户级配置。
+- 本轮改动（kb.py / README.md）**尚未提交**，需用户显性触发。
+
+## front matter 与增量机制复盘（2026-12-30）
+- **回归教训**：上一轮用 Edit 替换 `SKIP_DIRS`/`VALID_STATUS` 两行常量时，new_string 只写了 `SKIP_FILES` 等，把 `VALID_STATUS` 一并删掉 → `kb lint` 有 front matter 的文件即 `NameError`。冒烟脚本按「lint 输出分级报告」判定，未捕获该 traceback。已加回 `VALID_STATUS = {"active","draft","deprecated"}` 并重跑 smoke 16/15 + entry 15/15 通过。**改常量块/相邻行后必须 `git diff` 复核是否有被吞掉的行；冒烟断言要校验 stderr 无 Traceback，不能只判退出码。**
+- 设计定性：front matter 是**控制面**（status/tag 过滤、lint、冲突裁决），不进入**数据面**检索——`search_text = topic_path + heading_path + text`，不含 meta；实测改 title 为独有词检索不到。零 front matter 也能索引/检索/引用。
+- 真实库 337 文件：173 无 front matter、164 有但**全部缺 status**（151 缺 updated、10 缺 title、119 有 tags），`--status active` 默认「未标注视为有效」→ 全库通过、status 形同虚设；`--strict-status` 会把全库排除；协议里「status=active 优先 → updated 最新 → owner」无法执行。lint 538 项（ERROR 326）主要是规范与存量数据不匹配，非数据质量问题。
+- 增量链实测：watch 用 (mtime_ns,size) 快筛、do_build 用 sha256 判内容；touch 会触发全量哈希但 dirty=False 不写盘。只改 meta → sha256 变 → 重新分块写入新 meta（过滤生效），向量按块 ID 复用（正文未变，正确）。删除文件靠 valid_ids 回收向量。换模型其实**无需** `--reindex`（`consistent` 检查 backend/model 已自动全量重算），协议文档说法偏保守；但 tokenize/HASH_DIM/TOPIC_BOOST 等算法版本不进缓存键，改动必须 `build --reindex`。
+- 缓存键 `path#line_start` 缺陷再证：正文单行替换（行号不变）→ chunk id 不变 → 复用陈旧向量，与新正文重编码余弦仅 0.221，而 lex.json 已更新 → lex 新 / vec 旧。`--no-sync` 精确复现：制造新增文件后带 `--no-sync` 仍 synced=True（cmd_ask 未读取该参数）。
+- 待落地（未实施）：lint 分级降噪（有 fm 缺字段降 WARN）、`search_text` 可选纳入 title、三 JSON 写盘无跨文件事务（save_json 仅单文件 tmp+replace 原子）。
+
+## P0-1/P0-3 落地：内容指纹 + algo_version + --no-sync（2026-12-30，用户显性触发）
+- 改动前尝试 `git -c http.version=HTTP/1.1 fetch origin main` 失败（代理 `Empty reply from server`），但本地 HEAD = origin/main = `facde36`，与上轮 API 核验一致，视为已同步。
+- `chunk_fingerprint(chunk)` = `sha256(search_text(chunk))[:12]`，`_make_chunk` 的 id 改为 `路径#起始行#内容指纹`。指纹覆盖向量编码的全部输入（topic_path/heading_path/text），**不改 citation**（仍 `path#L起始行`）。只改 front matter 时指纹不变 → 向量正确复用；正文变而行号不变 → 新 ID → 旧向量回收、重算。
+- `algo_version()` = `dim/boost/rrf` 常量 + 固定探针 `hash_embedding(search_text(probe))` 的 sha256 前 12 位；写入 `vec.json["algo"]`，`do_build` 的 `consistent` 同时校验 `backend`/`model`/`algo`。tokenize / hash_embedding / search_text / HASH_DIM / TOPIC_BOOST 任一变更自动全量失效，无需手工 `--reindex`。探针法优于手写字段清单：不会漏掉编码链路上的函数改动。
+- `cmd_ask` 接线 `--no-sync`：`sync = {"dirty": False}`，跳过 `sync_index`；索引不存在仍走原有 `die` 提示。
+- **升级兼容**：旧索引 vec.json 无 `algo` → 首次同步自动全量重算（但实测真实库在 entry 回归中已被新代码写入 algo）；未变更文件的块 ID 保持旧格式，编辑该文件后才换成含指纹 ID，平滑升级无需 `--reindex`。
+- 验证：`/tmp/kb_cache_test.py` 30/30（正文改行号不变时缓存向量与新正文重编码 cos=1.0、纯 sem 不再陈旧、algo 来回切换均自动失效且跨进程一致、--no-sync 精确语义、删除回收、doctor）、smoke 16/16、entry 15/15、`py_compile`、真实库 `doctor`/`ask`/`stats` 稳定态 `synced=False`。已重装 `~/.local/bin/kb`（copy 方式）。
+- README 同步更新：存储布局、检索细节表新增「缓存/同步」两行、特点、ask 参数表、性能 FAQ、--no-sync FAQ、换模型 FAQ、改文档 FAQ、已知限制 P0-1/P0-3 标注已修；P0-2（min_vec 否决 BM25）仍未修。
+- 本轮改动（kb.py / README.md / memory.md）**未提交**，需用户显性触发。
+

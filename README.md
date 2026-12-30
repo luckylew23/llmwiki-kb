@@ -44,7 +44,7 @@ flowchart LR
 ~/.cache/llmwiki/<库名-绝对路径指纹>/       # --index-dir / KB_INDEX_DIR 可覆盖
   manifest.json    文件 sha256 / front matter / 块表 / 构建配置
   lex.json         BM25 倒排 + 中英 bigram 词频
-  vec.json         按块 ID 缓存的哈希向量或 sentence-transformers 向量
+  vec.json         按块 ID（含内容指纹）缓存的向量 + algo 算法指纹
   AGENTS.md        写作规范与问答协议
 ```
 
@@ -62,6 +62,8 @@ flowchart LR
 | 守门 | 语义余弦门槛（hash 0.08 / st 0.30）+ 查询词面 bigram 交集；不满足则 `empty=true` 拒答 |
 | 过滤 | `status` / `tag` / `path` 前缀；子目录执行时自动把当前目录设为作用域 |
 | 出处 | 每条命中带 `[相对路径#L起始行]`、`heading_path`、`topic_path`、两路排名 |
+| 缓存 | 块 ID = `路径#起始行#内容指纹(12位)`，指纹覆盖 `search_text`（含 `topic_path`/`heading_path`/`text`）；`vec.json` 另存 `algo` 指纹（编码常量 + 固定探针编码结果），算法一变自动全量失效 |
+| 同步 | `mtime_ns+size` 快筛（watch）→ `sha256` 判内容 → 变更文件重新分块 → 按块 ID 复用/重算向量 → `lex.json` 全量重建（doc id 为数组下标） |
 
 > 特征哈希向量是**词面分布的随机投影**，不是语义理解；它提供词面近似召回，同义词与口语改写需切换到真语义后端。
 
@@ -69,10 +71,10 @@ flowchart LR
 
 ## 特点
 
-- **零侵入**：索引、协议、缓存全部外置，raw 目录内零新增文件。
+- **零侵入**：索引、协议、缓存全部外置，raw 目录内零新增文件；唯一例外是可选 `--agent-entry` 生成的 `AGENTS.md` 指针（已排除索引）。
 - **零必需依赖**：Python 3.9+ 标准库即可运行；`kb.py` 单文件可独立执行，无需安装。
 - **自动定位 + 自动作用域**：在任意子目录执行 `kb ask . "问题"`，自动向上找到库根并把当前目录设为检索范围。
-- **自动增量同步**：按 sha256 指纹追平变更，未变文件与向量按块 ID 复用，无变更零写盘。
+- **自动增量同步**：sha256 追平变更，向量按「块 ID + 内容指纹」复用，算法指纹 `algo` 变更自动全量失效，无变更零写盘；`--no-sync` 可跳过同步。
 - **混合检索 + 可插拔真语义**：装好 `sentence-transformers` 即切换 `BAAI/bge-small-zh-v1.5`，命令与协议不变。
 - **出处可核对 / 防幻觉**：`--json` 输出结构化命中与 citation；`AGENTS.md` 协议要求只基于命中片段作答、逐条标注出处、无结果明确拒答。
 - **生命周期与体检**：`status` / `tags` / `updated` 元数据；`lint` 只读分级体检（ERROR/WARN/INFO），`doctor` 自检，`topics` 查看主题树。
@@ -113,6 +115,14 @@ python3 kb.py ask ~/Vault/Notebook "代理认证" --json
 ```
 
 不需要 `build`：`ask` / `stats` 每次会先自动追平文件变更。需要后台常驻时可开 `kb watch ~/Vault/Notebook --interval 3`。
+
+### 可选：为其他 Agent 生成发现入口
+
+```bash
+kb init ~/Vault/Notebook --agent-entry
+```
+
+在库根生成 `AGENTS.md` 指针（3–5 行命令入口，不复制协议全文），幂等可重复执行；已初始化时只刷新指针、不重建索引。**默认关闭**以保持零侵入。该文件名已加入 `SKIP_FILES`，不会被索引；已存在同名手工文件时跳过且不覆盖。详见 FAQ 首条。
 
 ### 部署结果核对
 
@@ -157,7 +167,7 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 
 | 命令 | 作用 |
 | --- | --- |
-| `kb init <目录>` | 首次外部建索引 + 生成协议文件；子目录执行会自动定位顶层库根 |
+| `kb init <目录> [--agent-entry]` | 首次外部建索引 + 生成协议文件；`--agent-entry` 额外在 raw 根生成 `AGENTS.md` 发现入口（已初始化时仅刷新指针） |
 | `kb ask <任意目录> "问题"` | 自动定位库根、自动作用域、自动增量同步、混合检索 |
 | `kb locate <目录> [--json]` | 查看解析出的库根、索引目录、协议路径与作用域 |
 | `kb protocol <目录>` | 打印协议全文 |
@@ -183,7 +193,7 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 | `--min-vec F` | 语义余弦门槛，0 关闭（hash 默认 0.08 / st 默认 0.30） |
 | `--explain` | 打印两路召回明细 |
 | `--json` | Agent 结构化输出 |
-| `--no-sync` | 跳过自动增量同步（注：当前版本接线中，见 FAQ） |
+| `--no-sync` | 跳过自动增量同步（索引须已存在；省去全库 sha256 扫描） |
 | `--verbose` | 打印作用域与同步信息 |
 
 ### `--json` 输出契约
@@ -250,24 +260,26 @@ updated: 2026-12-20
 ## FAQ
 
 **Q：AGENTS.md 是不是要放知识库根目录？否则其他 agent 怎么知道如何使用？**
-是。Claude Code / Codex / Cursor / WorkBuddy 等约定从 cwd 逐级向上找 `AGENTS.md`，当前生成在 `~/.cache/llmwiki/...` 的索引目录里，其他 agent 打开知识库时不会自动发现——这是「raw 零侵入」取舍的代价。三种解法：
+是，需要**分层发现**，而不是把协议全文挪进 raw：
 
-| 方案 | 做法 | 取舍 |
-| --- | --- | --- |
-| A 最小指针（推荐搭配 C） | raw 根放 3 行 `AGENTS.md`，写明 `kb ask . "问题" --json` 与 `kb protocol .` | 破坏「零新增」但只 1 个文件，任意 agent 可发现；需把 `AGENTS.md` 加入 `scan_files` 排除名单，否则会被自己索引成噪声 |
-| B 软链接 | raw 根 `AGENTS.md` → 索引目录协议全文 | 同样需排除索引；跨机器/备份易断链 |
-| C 宿主注入 | 不动 raw，在用户级 AGENTS/记忆或 agent 工具描述里写死 `kb protocol ~/Vault/Notebook` | 保持零侵入，但只对已配置的宿主生效 |
+| 层 | 位置 | 内容 | 谁读 |
+| --- | --- | --- | --- |
+| 派生层 | `~/.cache/llmwiki/<指纹>/AGENTS.md` | 协议全文（唯一事实源，`kb init` 生成） | `kb protocol <root>` |
+| 发现入口 | `<库根>/AGENTS.md` | 3–5 行指针，指向 `kb protocol .` / `kb ask . "问题" --json` / `kb locate . --json` | cwd 在库内的 Codex / Cursor / WorkBuddy / Claude Code（从 cwd 向上找 AGENTS.md） |
+| 宿主层 | 用户级 AGENTS / CLAUDE.md / 记忆 | 一行 `kb protocol ~/Vault/Notebook` | cwd 不在库内的宿主会话 |
 
-不改 raw 时的显式入口：`kb protocol <root>` 打印全文，`kb locate <root> --json` 给出 `protocol` 绝对路径。改动知识库根目录前请先确认。
+**已落地的做法**：`kb init <root> --agent-entry` 生成发现入口（默认关闭，保持零侵入；幂等；已存在手工 `AGENTS.md` 时跳过不覆盖）；`kb.py` 的 `SKIP_FILES = {"AGENTS.md","CLAUDE.md","GEMINI.md"}` 在 `scan_files` 与 `file_signature` 中排除这些文件，避免指针被自己索引成噪声。协议全文仍只留在派生层，避免双源漂移。
+
+其他 agent 的发现路径：库根指针（自动）→ 宿主级注入（跨 cwd 兜底）→ 显式 `kb protocol <root>` / `kb locate <root> --json`（已知 `kb` 命令时）。`AGENTS.md` 会被 Obsidian 显示为笔记、被 github-sync 同步到其他机器（clone 后自动可发现，属净收益）。Claude Code 可在库根软链 `CLAUDE.md` → `AGENTS.md`（同样已在排除名单）。
 
 **Q：为什么每次问要 5 秒左右，怎么优化？**
-当前 337 文件 / 12896 块实测 5.2–5.4s，分解：`sync_index` 全量 sha256 扫描 2.35s、反序列化三个 JSON（约 95MB）2.02s、纯 Python 向量点积 0.5s。短期用 `--no-sync`（接线后）或 `--mode lex`；中期把 `vec.json` 换成标准库 `array('f')` 二进制 / sqlite3 并做索引内存映射，可去掉大头。文件数上万会线性劣化，不适合大规模库。
+当前 337 文件 / 12896 块实测 5.2–5.4s，分解：`sync_index` 全量 sha256 扫描 2.35s、反序列化三个 JSON（约 95MB）2.02s、纯 Python 向量点积 0.5s。短期用 `--no-sync` 或 `--mode lex`；中期把 `vec.json` 换成标准库 `array('f')` 二进制 / sqlite3 并做索引内存映射，可去掉大头。文件数上万会线性劣化，不适合大规模库。
 
-**Q：`--no-sync` 好像没生效？**
-当前 v5.0.0 的 `cmd_ask` 未读取该参数，属已知缺陷（P0），下版修复。
+**Q：`--no-sync` 怎么用？**
+已接线。索引已存在时跳过自动同步，省去全库 sha256 扫描（约 2.35s）；代价是新改/新增文档不会被检索到。批量查询或只读场景用 `kb ask <root> "问题" --no-sync --json`，随后跑一次不带该参数的 `ask` 或 `kb build` 追平。`stats` 同样支持。
 
 **Q：明明文档里有，为什么 `empty=true`？**
-两个已知原因：① `min_vec` 语义门槛会一票否决 hybrid 模式的 BM25 结果；② 改了文件内容但行号没变时，`vec.json` 按「路径#行号」复用了旧向量，语义分支陈旧（详见「已知限制」）。临时排查：`--explain` 看两路召回、`--mode lex` 验证词法命中、`--min-vec 0` 关闭门槛。
+已知原因：`min_vec` 语义门槛在 hybrid 下会一票否决 BM25 结果（P0 未修，见「已知限制」）。临时排查：`--explain` 看两路召回、`--mode lex` 验证词法命中、`--min-vec 0` 关闭门槛。
 
 **Q：`empty=false` 但结果跑题？**
 守门用「查询 bigram 交集 ≥2」判定，颗粒较粗；实测「高风险多久升级」会返回只含「高风险」的片段。建议人工核对 `hits` 的 `text` 与 `bm25_rank`，或用 `--mode lex` + `--explain` 复核；后续版本改为 BM25 分数阈值 + 查询词覆盖率。
@@ -276,7 +288,7 @@ updated: 2026-12-20
 不能。它是词面分布的随机投影（1024 维，本库词表 90774 token，负载因子 88.6，碰撞高），实测口语改写查询会把无关片段拉进 top3。要语义召回请 `pip install sentence-transformers && kb build <root> --reindex`。
 
 **Q：切了语义模型后命令要改吗？**
-不用。`ask` 的协议、参数、输出契约都不变；`build --reindex` 只重算 `vec.json`。`KB_EMB_MODEL` 换模型须再次 `--reindex`。
+不用。`ask` 的协议、参数、输出契约都不变。切后端/换模型时 `consistent` 检查（`backend`/`model`/`algo`）会自动让旧 `vec.json` 失效并全量重算，无需手工 `--reindex`；`--reindex` 现在只用于强制全量重建或校验。同理，修改 `tokenize` / `HASH_DIM` / `TOPIC_BOOST` 等算法常量后 `algo` 指纹变化，缓存也会自动失效。
 
 **Q：索引在哪？移动/重命名知识库会怎样？**
 索引目录按 raw **绝对路径**的指纹隔离（`kb locate` 可查）。移动库后需对新路径重新 `kb init`；旧索引可留可删。用 `--index-dir` / `KB_INDEX_DIR` 可固定位置。
@@ -291,7 +303,7 @@ updated: 2026-12-20
 默认 hash 后端完全离线、零下载。只有启用 `sentence-transformers` 才需下载模型；在本地跑模型可规避内网 SSO 代理认证问题。
 
 **Q：改了文档要不要手动 build？**
-不用。`ask` / `stats` 每次自动按 sha256 追平变更；`watch` 只是可选常驻监听。但见「已知限制」①：内容变化而行号不变时向量不会重算，建议改完跑一次 `kb build <root> --reindex` 兜底。
+不用。`ask` / `stats` 每次自动按 sha256 追平变更；块 ID 含内容指纹，内容变而行号不变也会重算向量。`watch` 只是可选常驻监听。旧索引（v5.0.0 格式）可平滑升级：未变更文件的块 ID 保持旧格式，一旦编辑即换成含指纹的新 ID，无需 `--reindex`。
 
 **Q：索引坏了/想清空？**
 删掉索引目录（`kb locate` 给出的 `index_dir`）后重新 `kb init` 即可，raw 不受影响。
@@ -306,9 +318,9 @@ updated: 2026-12-20
 基于 2026-12-30 实测（337 文件 / 12896 块）确认：
 
 **P0 正确性**
-1. 向量缓存键为「路径#行号」，内容变而行号不变时复用旧向量 → 增量同步后语义分支陈旧（隔离库已复现：改文件后 `--mode lex` 命中而 hybrid 拒答）。改为 `id + 内容指纹`。
-2. `min_vec` 门槛在 hybrid 下能否决 BM25 结果，与「BM25 兜底」目标冲突；改为两路皆空才 `empty`。
-3. `--no-sync` 未接线。
+1. ~~向量缓存键为「路径#行号」，内容变而行号不变时复用旧向量~~ **已修**：块 ID 改为 `路径#起始行#内容指纹`，`vec.json` 增加 `algo` 算法指纹自动失效缓存；`/tmp/kb_cache_test.py` 30/30 验证（正文改行号不变时向量与新正文重编码余弦 1.0）。
+2. `min_vec` 门槛在 hybrid 下能否决 BM25 结果，与「BM25 兜底」目标冲突；改为两路皆空才 `empty`。**仍未修**。
+3. ~~`--no-sync` 未接线~~ **已修**：`cmd_ask` 按参数跳过 `sync_index`，索引不存在时给出原有报错。
 
 **P1 有效性**
 4. hash 后端下 RRF 两路等权，语义分支常为噪声（实测 hybrid 有时劣于纯 lex）；按后端给 vec 分支降权或按词面覆盖率重排。
@@ -317,7 +329,7 @@ updated: 2026-12-20
 7. 索引改二进制 / sqlite3 存储，去掉 2s 反序列化；保持零依赖。
 
 **P2 易用性**
-8. AGENTS.md 可发现性（见 FAQ）、`install` 改软链、增量写盘、MCP/HTTP 入口、status/updated 落地与 lint 噪音治理。
+8. ~~AGENTS.md 可发现性~~ 已解决（`--agent-entry` + `SKIP_FILES` + 宿主级注入，见 FAQ）；剩余：`install` 改软链、增量写盘、MCP/HTTP 入口、status/updated 落地与 lint 噪音治理。
 
 ---
 
