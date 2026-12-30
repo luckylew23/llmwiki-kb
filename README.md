@@ -1,65 +1,159 @@
 # llmwiki-kb
 
-轻量 llmwiki 混合检索内核：**单文件、零必需依赖、零侵入文档库**。把任意文件夹里的 Markdown / 纯文本变成可检索、可追溯、可自动同步的知识库，供人和 Agent 使用。
+轻量本地混合检索内核：**单文件、零必需依赖、零侵入文档库**。把任意文件夹里的 Markdown / 纯文本变成可检索、可追溯、可自动同步的知识库，供人和 Agent 使用。
 
-- **raw 只读**：索引、协议、缓存全部外置，文档库内零新增文件
-- **自动定位 + 自动作用域**：在任意子目录执行 `kb ask . "问题"`，自动找到顶层库根并把当前目录设为检索范围
-- **自动增量同步**：按 sha256 指纹追平变更，未变文件与向量复用，无变更零写盘
-- **混合检索**：中文 bigram BM25 + 特征哈希向量，RRF(k=60) 融合，相关性守门与拒答
-- **可插拔真语义**：装好 `sentence-transformers` 即切换到 `BAAI/bge-small-zh-v1.5`，命令与协议不变
-- **出处可核对**：每条命中带 `[相对路径#L起始行]`、标题路径与主题路径
+核心思路：**词面检索（BM25）兜底 + 特征哈希/语义向量补充 + RRF 融合**，全部在标准库内离线完成；索引、协议、缓存一律外置，事实源目录只读。
 
-## 快速开始
+---
+
+## 架构
+
+### 三层模型
+
+| 层 | 位置 | 规则 |
+| --- | --- | --- |
+| raw | 事实源文件夹与 `.md` / `.txt` 等纯文本 | 唯一事实源；由人或经人 review 后修改，内核只读不写 |
+| derived | `~/.cache/llmwiki/<库名-绝对路径指纹>/` | 自动生成与增量同步；可删可重建；不手改、不备份、不在 raw 内 |
+| schema | 索引目录内的 `AGENTS.md` | 写作规范与问答协议，Agent 会话开始先读 |
+
+**目录即主题**，支持任意深度嵌套，不设重复的 `category` 字段：目录推导 `topic_path` 参与加权与 `--path` 前缀过滤；`tags` 只表达跨主题横向关联；`status` / `updated` 用于生命周期与冲突裁决。
+
+### 数据流
+
+```mermaid
+flowchart LR
+  A[raw<br/>md/txt] --> B[scan + sha256<br/>增量比对]
+  B --> C[按标题层级分块<br/>行号对齐]
+  C --> D[BM25 倒排<br/>中英 bigram]
+  C --> E[向量缓存<br/>hash 1024 维 / 可选 bge]
+  Q[查询] --> D --> F[RRF k=60 融合]
+  Q --> E --> F
+  F --> G[守门与过滤<br/>status/tag/path/余弦]
+  G --> H[hits<br/>片段 + citation]
+  H --> I[Agent 按协议作答]
+```
+
+### 存储布局
+
+```text
+<raw 事实源>/                                # 只读，零新增
+  项目管理/架构/2026/ADR-003.md
+  健康/体检指标.md
+  inbox/速记.txt
+
+~/.cache/llmwiki/<库名-绝对路径指纹>/       # --index-dir / KB_INDEX_DIR 可覆盖
+  manifest.json    文件 sha256 / front matter / 块表 / 构建配置
+  lex.json         BM25 倒排 + 中英 bigram 词频
+  vec.json         按块 ID 缓存的哈希向量或 sentence-transformers 向量
+  AGENTS.md        写作规范与问答协议
+```
+
+写盘使用文件锁 + 临时文件原子替换，损坏锁自动回收；不同库按绝对路径指纹自动隔离。
+
+### 检索细节
+
+| 环节 | 实现 |
+| --- | --- |
+| 分块 | 按 Markdown 标题层级切块，代码块不打断；过长段落按空行再拆；`line_start` 严格对齐原文件 |
+| 分词 | 英文/数字整词 + 中文 bigram（单字兜底），大小写归一 |
+| 词法 | BM25（k1=1.5, b=0.75）；目录主题词额外加权（TOPIC_BOOST=1.6） |
+| 向量 | 默认 `blake2b` 符号特征哈希（1024 维、零模型）；可选 `BAAI/bge-small-zh-v1.5` |
+| 融合 | RRF(k=60) 等权融合两路排名；`--mode hybrid\|lex\|sem` 可切换 |
+| 守门 | 语义余弦门槛（hash 0.08 / st 0.30）+ 查询词面 bigram 交集；不满足则 `empty=true` 拒答 |
+| 过滤 | `status` / `tag` / `path` 前缀；子目录执行时自动把当前目录设为作用域 |
+| 出处 | 每条命中带 `[相对路径#L起始行]`、`heading_path`、`topic_path`、两路排名 |
+
+> 特征哈希向量是**词面分布的随机投影**，不是语义理解；它提供词面近似召回，同义词与口语改写需切换到真语义后端。
+
+---
+
+## 特点
+
+- **零侵入**：索引、协议、缓存全部外置，raw 目录内零新增文件。
+- **零必需依赖**：Python 3.9+ 标准库即可运行；`kb.py` 单文件可独立执行，无需安装。
+- **自动定位 + 自动作用域**：在任意子目录执行 `kb ask . "问题"`，自动向上找到库根并把当前目录设为检索范围。
+- **自动增量同步**：按 sha256 指纹追平变更，未变文件与向量按块 ID 复用，无变更零写盘。
+- **混合检索 + 可插拔真语义**：装好 `sentence-transformers` 即切换 `BAAI/bge-small-zh-v1.5`，命令与协议不变。
+- **出处可核对 / 防幻觉**：`--json` 输出结构化命中与 citation；`AGENTS.md` 协议要求只基于命中片段作答、逐条标注出处、无结果明确拒答。
+- **生命周期与体检**：`status` / `tags` / `updated` 元数据；`lint` 只读分级体检（ERROR/WARN/INFO），`doctor` 自检，`topics` 查看主题树。
+- **跨平台**：macOS / Linux / Windows 路径一致，索引目录可用 `--index-dir` 或环境变量覆盖。
+
+### 边界
+
+- 默认档是**词面检索**，不是语义检索；中文 bigram 词典、1024 维哈希存在碰撞（本库实测词表 90774 token / 1024 维）。
+- 全库线性扫描：检索为 O(N·dim) 纯 Python，无 ANN 索引、无量化、无重排；随文件数线性劣化。
+- 无评测基准、无 MCP/HTTP 服务入口；Agent 通过 subprocess 调用 CLI。
+
+---
+
+## 部署方式
+
+### 环境要求
+
+Python 3.9+，仅标准库。可选：`sentence-transformers`（真语义后端）。
+
+### 三步部署
 
 ```bash
 # 1. 安装为全局命令（只需一次，写入 ~/.local/bin/kb）
-python3 kb.py install
+cd ~/Work/llmwiki-kb && python3 kb.py install
 
-# 2. 初始化你的笔记库（仅首次；raw 目录内零新增文件）
+# 2. 初始化笔记库（仅首次；raw 目录内零新增文件）
 kb init ~/Vault/Notebook
 
 # 3. 检索：在库根或任意子目录都可以直接问
-kb ask . "高风险多久升级" --status active
+kb ask . "代理认证" --status active --json
+```
+
+不装全局命令也可直接跑单文件：
+
+```bash
+python3 kb.py init ~/Vault/Notebook
+python3 kb.py ask ~/Vault/Notebook "代理认证" --json
 ```
 
 不需要 `build`：`ask` / `stats` 每次会先自动追平文件变更。需要后台常驻时可开 `kb watch ~/Vault/Notebook --interval 3`。
 
-## Agent 接入
-
-Agent 会话开始读一次协议即可（不需要预知目录约定）：
+### 部署结果核对
 
 ```bash
-kb protocol .                                    # 打印协议正文
-kb ask . "高风险多久升级" --status active --json  # 结构化检索
+kb doctor ~/Vault/Notebook   # 版本、后端、锁、索引、协议、健康检查
+kb locate ~/Vault/Notebook   # 库根 / 索引目录 / 协议路径 / 作用域
+kb stats  ~/Vault/Notebook   # 文件数、块数、后端、维度、status 分布
 ```
 
-`--json` 输出契约：
+### 可选：升级到真语义向量
 
-```json
-{
-  "query": "高风险多久升级",
-  "root": "/Users/you/Vault/Notebook",
-  "scope": "项目管理/架构/2026",
-  "empty": false,
-  "synced": false,
-  "hits": [
-    {
-      "citation": "[项目管理/风险管理流程.md#L8]",
-      "path": "项目管理/风险管理流程.md",
-      "line_start": 8,
-      "line_end": 12,
-      "heading_path": "风险管理流程 › 风险等级",
-      "topic_path": "项目管理",
-      "text": "...",
-      "score": 0.0327
-    }
-  ]
-}
+```bash
+pip install sentence-transformers
+kb build ~/Vault/Notebook --reindex          # 自动切换 BAAI/bge-small-zh-v1.5
+KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 ```
 
-协议约定（详见 `AGENTS.md`）：只基于 `hits` 片段作答并逐条标注出处；`empty=true` 或片段不足时回答「文档库中没有相关内容」；子目录作用域无结果时先询问是否放宽到全库；不直接修改 raw 文件。
+换模型/维度只重算 `vec.json`，检索命令与协议不变。本地运行模型可避免内网 SSO 代理导致的 407。
 
-## 命令一览
+### 环境变量与配置
+
+| 变量 | 作用 |
+| --- | --- |
+| `KB_INDEX_DIR` | 覆盖索引目录（等价 `--index-dir`） |
+| `KB_INDEX_ROOT` | 覆盖索引根目录（默认 `~/.cache/llmwiki`） |
+| `KB_EMB_MODEL` | 覆盖语义模型名 |
+| `KB_QUERY_INSTRUCTION` | 覆盖查询指令模板，含 `{q}`；设为 `none` 关闭 |
+
+构建配置（`ext` / `backend` / `follow_links`）持久化在 `manifest.json`，`ask` 自动沿用上次配置。
+
+### 多库 / 重装 / 升级
+
+- 每个 raw 库按绝对路径的 sha256 指纹独立隔离，互不干扰。
+- `install` 是**复制** `kb.py` 到 `~/.local/bin/kb`；仓库代码更新后需重新 `python3 kb.py install`。
+- 索引是纯派生层，可随时删除并 `kb init` 重建；换模型或全量重建用 `kb build <root> --reindex`。
+
+---
+
+## 使用说明
+
+### 命令一览
 
 | 命令 | 作用 |
 | --- | --- |
@@ -75,11 +169,66 @@ kb ask . "高风险多久升级" --status active --json  # 结构化检索
 | `kb doctor <目录>` | 环境与索引自检 |
 | `kb install` | 安装为全局 `kb` 命令 |
 
-`ask` 常用参数：`--status active`（默认排除 `deprecated` / `draft`，未标注视为有效）、`--strict-status`、`--tag`、`--path 项目管理/`、`--no-scope`、`--mode hybrid|lex|sem`、`--topk`、`--explain`、`--json`、`--no-sync`、`--verbose`。
+### `ask` 参数
 
-## 主题分类与元数据
+| 参数 | 说明 |
+| --- | --- |
+| `--topk N` | 返回条数，默认 5 |
+| `--status active` | 默认排除 `deprecated` / `draft`，未标注视为有效 |
+| `--strict-status` | 严格按 status 值匹配 |
+| `--tag TAG` | 按 front matter `tags` 过滤 |
+| `--path 项目管理/` | 限定目录前缀（含递归子目录），覆盖自动作用域 |
+| `--no-scope` | 关闭自动目录作用域，全库检索 |
+| `--mode hybrid\|lex\|sem` | 选择融合 / 纯词法 / 纯向量 |
+| `--min-vec F` | 语义余弦门槛，0 关闭（hash 默认 0.08 / st 默认 0.30） |
+| `--explain` | 打印两路召回明细 |
+| `--json` | Agent 结构化输出 |
+| `--no-sync` | 跳过自动增量同步（注：当前版本接线中，见 FAQ） |
+| `--verbose` | 打印作用域与同步信息 |
 
-**目录即主题**，支持任意深度嵌套，不设重复的 `category` 字段：目录推导 `topic_path` 并参与加权与 `--path` 前缀过滤；`tags` 只表达跨主题横向关联；`status` / `updated` 用于生命周期与冲突裁决。
+### `--json` 输出契约
+
+```json
+{
+  "version": "5.0.0",
+  "query": "代理认证",
+  "root": "/Users/admin/Vault/Notebook",
+  "scope": "",
+  "backend": "hash",
+  "synced": false,
+  "empty": false,
+  "hits": [
+    {
+      "rank": 1,
+      "citation": "[项目管理/风险管理流程.md#L8]",
+      "path": "项目管理/风险管理流程.md",
+      "line_start": 8,
+      "line_end": 12,
+      "heading_path": "风险管理流程 › 风险等级",
+      "topic_path": "项目管理",
+      "text": "...",
+      "score": 0.0327,
+      "bm25_rank": 1,
+      "vec_rank": 1
+    }
+  ]
+}
+```
+
+`synced` 表示本次是否发生了索引写盘；`empty=true` 时 `hits` 为空，Agent 应回答「文档库中没有相关内容」。
+
+### Agent 接入
+
+Agent 会话开始读一次协议即可（不需要预知目录约定）：
+
+```bash
+kb protocol ~/Vault/Notebook
+kb ask ~/Vault/Notebook "代理认证" --status active --json
+```
+
+协议约定（详见索引目录 `AGENTS.md`）：只基于 `hits` 片段作答并逐条标注出处；`empty=true` 或片段不足时回答「文档库中没有相关内容」；子目录作用域无结果时先询问是否放宽到全库；不直接修改 raw 文件；冲突裁决按 `status=active` → `updated` 最新 → 有明确 `owner` 优先。
+
+### 主题分类与元数据
 
 front matter **可选**，零元数据也能被索引和引用；正式文档建议最小集：
 
@@ -96,47 +245,81 @@ updated: 2026-12-20
 
 默认只收录 `.md / .markdown / .txt / .text`，自动跳过隐藏目录、`.git`、`node_modules`、`__pycache__` 与符号链接目录（可用 `--ext` 扩展、`--follow-links` 开启软链跟随并带环检测）。
 
-## 存储布局
+---
 
-```text
-<raw 事实源>/                                # 只读，零新增
-  项目管理/架构/2026/ADR-003.md
-  健康/体检指标.md
-  inbox/速记.txt
+## FAQ
 
-~/.cache/llmwiki/<库名-绝对路径指纹>/       # 独立派生目录（--index-dir / KB_INDEX_DIR 可覆盖）
-  manifest.json    文件 sha256 / front matter / 块表 / 构建配置
-  lex.json         BM25 倒排 + 中英 bigram 词频
-  vec.json         按块 ID 缓存的哈希向量或 sentence-transformers 向量
-  AGENTS.md        写作规范与问答协议
-```
+**Q：AGENTS.md 是不是要放知识库根目录？否则其他 agent 怎么知道如何使用？**
+是。Claude Code / Codex / Cursor / WorkBuddy 等约定从 cwd 逐级向上找 `AGENTS.md`，当前生成在 `~/.cache/llmwiki/...` 的索引目录里，其他 agent 打开知识库时不会自动发现——这是「raw 零侵入」取舍的代价。三种解法：
 
-派生层随时可删可重建；不同库按绝对路径指纹自动隔离。写盘使用文件锁 + 临时文件原子替换，损坏锁自动回收。
+| 方案 | 做法 | 取舍 |
+| --- | --- | --- |
+| A 最小指针（推荐搭配 C） | raw 根放 3 行 `AGENTS.md`，写明 `kb ask . "问题" --json` 与 `kb protocol .` | 破坏「零新增」但只 1 个文件，任意 agent 可发现；需把 `AGENTS.md` 加入 `scan_files` 排除名单，否则会被自己索引成噪声 |
+| B 软链接 | raw 根 `AGENTS.md` → 索引目录协议全文 | 同样需排除索引；跨机器/备份易断链 |
+| C 宿主注入 | 不动 raw，在用户级 AGENTS/记忆或 agent 工具描述里写死 `kb protocol ~/Vault/Notebook` | 保持零侵入，但只对已配置的宿主生效 |
 
-## 升级到真语义向量
+不改 raw 时的显式入口：`kb protocol <root>` 打印全文，`kb locate <root> --json` 给出 `protocol` 绝对路径。改动知识库根目录前请先确认。
 
-默认特征哈希档零依赖、离线可用，提供词面近似而非真语义理解。需要口语改写与同义词召回时：
+**Q：为什么每次问要 5 秒左右，怎么优化？**
+当前 337 文件 / 12896 块实测 5.2–5.4s，分解：`sync_index` 全量 sha256 扫描 2.35s、反序列化三个 JSON（约 95MB）2.02s、纯 Python 向量点积 0.5s。短期用 `--no-sync`（接线后）或 `--mode lex`；中期把 `vec.json` 换成标准库 `array('f')` 二进制 / sqlite3 并做索引内存映射，可去掉大头。文件数上万会线性劣化，不适合大规模库。
 
-```bash
-pip install sentence-transformers
-kb build ~/Vault/Notebook --reindex          # 自动切换 BAAI/bge-small-zh-v1.5
-KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex  # 可选换模型
-```
+**Q：`--no-sync` 好像没生效？**
+当前 v5.0.0 的 `cmd_ask` 未读取该参数，属已知缺陷（P0），下版修复。
 
-换模型/维度只重算 `vec.json`，检索命令与协议不变。本地运行模型可避免内网 SSO 代理导致的 407。
+**Q：明明文档里有，为什么 `empty=true`？**
+两个已知原因：① `min_vec` 语义门槛会一票否决 hybrid 模式的 BM25 结果；② 改了文件内容但行号没变时，`vec.json` 按「路径#行号」复用了旧向量，语义分支陈旧（详见「已知限制」）。临时排查：`--explain` 看两路召回、`--mode lex` 验证词法命中、`--min-vec 0` 关闭门槛。
 
-## 环境要求
+**Q：`empty=false` 但结果跑题？**
+守门用「查询 bigram 交集 ≥2」判定，颗粒较粗；实测「高风险多久升级」会返回只含「高风险」的片段。建议人工核对 `hits` 的 `text` 与 `bm25_rank`，或用 `--mode lex` + `--explain` 复核；后续版本改为 BM25 分数阈值 + 查询词覆盖率。
 
-Python 3.9+，仅使用标准库；macOS / Linux / Windows 路径一致。`kb.py` 单文件即可独立运行，无需安装：
+**Q：哈希向量能理解同义词/口语改写吗？**
+不能。它是词面分布的随机投影（1024 维，本库词表 90774 token，负载因子 88.6，碰撞高），实测口语改写查询会把无关片段拉进 top3。要语义召回请 `pip install sentence-transformers && kb build <root> --reindex`。
 
-```bash
-python3 kb.py init ~/Vault/Notebook
-python3 kb.py ask . "问题" --json
-```
+**Q：切了语义模型后命令要改吗？**
+不用。`ask` 的协议、参数、输出契约都不变；`build --reindex` 只重算 `vec.json`。`KB_EMB_MODEL` 换模型须再次 `--reindex`。
 
-## 协议模板
+**Q：索引在哪？移动/重命名知识库会怎样？**
+索引目录按 raw **绝对路径**的指纹隔离（`kb locate` 可查）。移动库后需对新路径重新 `kb init`；旧索引可留可删。用 `--index-dir` / `KB_INDEX_DIR` 可固定位置。
 
-仓库根目录的 `AGENTS.md` 是协议模板；`kb init` 会把填入实际 raw 路径与索引目录的副本生成到独立索引目录，Agent 读那一份即可。
+**Q：能同时管多个知识库吗？**
+能，各库路径指纹不同、索引独立。用 `kb ask <某库内任意目录> ...` 自动定位，无需切换配置。
+
+**Q：Windows 能用吗？**
+能。`install` 在 Windows 生成 `~/.local/bin/kb.cmd`；路径与锁逻辑跨平台一致。需把该目录加入 PATH。
+
+**Q：内网代理 / 407 怎么办？**
+默认 hash 后端完全离线、零下载。只有启用 `sentence-transformers` 才需下载模型；在本地跑模型可规避内网 SSO 代理认证问题。
+
+**Q：改了文档要不要手动 build？**
+不用。`ask` / `stats` 每次自动按 sha256 追平变更；`watch` 只是可选常驻监听。但见「已知限制」①：内容变化而行号不变时向量不会重算，建议改完跑一次 `kb build <root> --reindex` 兜底。
+
+**Q：索引坏了/想清空？**
+删掉索引目录（`kb locate` 给出的 `index_dir`）后重新 `kb init` 即可，raw 不受影响。
+
+**Q：方案评估结论在哪？**
+`~/Vault/Notebook/artifacts/llmwiki-kb-方案评估.md`（完整性 / 有效性 / 易用性实测与改进优先级）。
+
+---
+
+## 已知限制与改进路线
+
+基于 2026-12-30 实测（337 文件 / 12896 块）确认：
+
+**P0 正确性**
+1. 向量缓存键为「路径#行号」，内容变而行号不变时复用旧向量 → 增量同步后语义分支陈旧（隔离库已复现：改文件后 `--mode lex` 命中而 hybrid 拒答）。改为 `id + 内容指纹`。
+2. `min_vec` 门槛在 hybrid 下能否决 BM25 结果，与「BM25 兜底」目标冲突；改为两路皆空才 `empty`。
+3. `--no-sync` 未接线。
+
+**P1 有效性**
+4. hash 后端下 RRF 两路等权，语义分支常为噪声（实测 hybrid 有时劣于纯 lex）；按后端给 vec 分支降权或按词面覆盖率重排。
+5. 守门太粗，存在假阳性；改 BM25 分数阈值 + 查询词覆盖率。
+6. 建 20–30 条 query→期望 citation 回归基准，固定跑 recall@5 / MRR / 拒答正确率。
+7. 索引改二进制 / sqlite3 存储，去掉 2s 反序列化；保持零依赖。
+
+**P2 易用性**
+8. AGENTS.md 可发现性（见 FAQ）、`install` 改软链、增量写盘、MCP/HTTP 入口、status/updated 落地与 lint 噪音治理。
+
+---
 
 ## License
 
