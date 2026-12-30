@@ -35,7 +35,7 @@
 - 顺带修上游小问题：`cmd_init` 的 `locate_root(given)` 未传 `--index-dir`，导致显式索引目录时误判为「未初始化」并走完整 init；已改为 `locate_root(given, args.index_dir)`。
 - 验证：`/tmp/kb_entry_test.py` 15/15（含真实库生成指针后 sync 文件数 12910 不变、指针不被索引、doctor 健康），`/tmp/kb_smoke.py` 回归 16/16。
 - 已在 `~/Vault/Notebook/AGENTS.md` 生成指针（用户确认后）；`~/.codex` 目录不存在，未创建 Codex 用户级配置。
-- 本轮改动（kb.py / README.md）**尚未提交**，需用户显性触发。
+- 本轮改动（kb.py / README.md）已于 `33cb49c` 提交并推送 main。
 
 ## front matter 与增量机制复盘（2026-12-30）
 - **回归教训**：上一轮用 Edit 替换 `SKIP_DIRS`/`VALID_STATUS` 两行常量时，new_string 只写了 `SKIP_FILES` 等，把 `VALID_STATUS` 一并删掉 → `kb lint` 有 front matter 的文件即 `NameError`。冒烟脚本按「lint 输出分级报告」判定，未捕获该 traceback。已加回 `VALID_STATUS = {"active","draft","deprecated"}` 并重跑 smoke 16/15 + entry 15/15 通过。**改常量块/相邻行后必须 `git diff` 复核是否有被吞掉的行；冒烟断言要校验 stderr 无 Traceback，不能只判退出码。**
@@ -53,5 +53,5 @@
 - **升级兼容**：旧索引 vec.json 无 `algo` → 首次同步自动全量重算（但实测真实库在 entry 回归中已被新代码写入 algo）；未变更文件的块 ID 保持旧格式，编辑该文件后才换成含指纹 ID，平滑升级无需 `--reindex`。
 - 验证：`/tmp/kb_cache_test.py` 30/30（正文改行号不变时缓存向量与新正文重编码 cos=1.0、纯 sem 不再陈旧、algo 来回切换均自动失效且跨进程一致、--no-sync 精确语义、删除回收、doctor）、smoke 16/16、entry 15/15、`py_compile`、真实库 `doctor`/`ask`/`stats` 稳定态 `synced=False`。已重装 `~/.local/bin/kb`（copy 方式）。
 - README 同步更新：存储布局、检索细节表新增「缓存/同步」两行、特点、ask 参数表、性能 FAQ、--no-sync FAQ、换模型 FAQ、改文档 FAQ、已知限制 P0-1/P0-3 标注已修；P0-2（min_vec 否决 BM25）仍未修。
-- 本轮改动（kb.py / README.md / memory.md）**未提交**，需用户显性触发。
+- 本轮改动（kb.py / README.md / memory.md）已于 `33cb49c` + `5202dd8` 提交并推送 main。
 
