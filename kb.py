@@ -39,6 +39,21 @@ RRF_K = 60
 TOPIC_BOOST = 1.6
 SKIP_DIRS = {".git", ".obsidian", ".trash", "node_modules", "__pycache__", ".llmwiki"}
 VALID_STATUS = {"active", "draft", "deprecated"}
+SKIP_FILES = {"AGENTS.md", "CLAUDE.md", "GEMINI.md"}
+AGENTS_ENTRY_MARK = "# 文档库协议（指针"
+AGENTS_ENTRY = """# 文档库协议（指针，勿手改）
+
+本目录是 llmwiki 知识库（raw 事实源），检索与问答前先读协议：
+
+```bash
+kb protocol .                 # 打印协议全文（写作规范 + 问答协议 + 防幻觉规则）
+kb locate . --json            # 查看库根、索引目录、protocol 路径与作用域
+kb ask . "问题" --status active --json   # 统一检索入口，按 hits 片段作答并标注出处
+```
+
+协议全文在独立索引目录（见 `kb locate . --json` 的 `protocol` 字段），本文件只是发现入口。
+raw 目录只读：不要直接改写文档，只输出修改建议由人 review 后入库。
+"""
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
@@ -157,9 +172,13 @@ def chunk_plain(rel_path, body, start_line, meta):
     return chunks
 
 
+def chunk_fingerprint(chunk):
+    """对向量编码输入 search_text 取内容指纹，作为块 ID 与向量缓存键的一部分。"""
+    return hashlib.sha256(search_text(chunk).encode("utf-8")).hexdigest()[:12]
+
+
 def _make_chunk(rel_path, line_start, line_end, heading_path, text, meta):
-    return {
-        "id": f"{rel_path}#{line_start}",
+    chunk = {
         "path": rel_path,
         "line_start": line_start,
         "line_end": line_end,
@@ -168,6 +187,8 @@ def _make_chunk(rel_path, line_start, line_end, heading_path, text, meta):
         "meta": meta,
         "text": text,
     }
+    chunk["id"] = f"{rel_path}#{line_start}#{chunk_fingerprint(chunk)}"
+    return chunk
 
 
 def _split_long_lines(lines, start_line, limit):
@@ -235,6 +256,20 @@ def hash_embedding(text, dim=HASH_DIM):
 def _normalize(vec):
     norm = math.sqrt(sum(x * x for x in vec))
     return [x / norm for x in vec] if norm else list(vec)
+
+
+def algo_version():
+    """向量编码算法指纹：显式常量 + 固定探针编码结果。
+
+    tokenize / hash_embedding / search_text / HASH_DIM 等任一变更都会改变探针输出，
+    使旧 vec.json 自动失效，无需手工 build --reindex。
+    """
+    probe = {"heading_path": "探针 › 标题", "topic_path": "主题 › 子主题",
+             "text": "代理 SSO 认证 hybrid retrieval 高风险事件 24 小时"}
+    vec = hash_embedding(search_text(probe))
+    raw = "|".join([f"dim={HASH_DIM}", f"boost={TOPIC_BOOST}", f"rrf={RRF_K}",
+                    ",".join(f"{x:.9f}" for x in vec)])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
 
 
 _ST_CACHE = {}
@@ -404,7 +439,7 @@ def scan_files(root, exts, follow_links=False):
                 continue
             seen.add(real)
         for fn in filenames:
-            if fn.startswith("."):
+            if fn.startswith(".") or fn in SKIP_FILES:
                 continue
             if os.path.splitext(fn)[1].lower() in exts:
                 found.append(os.path.relpath(os.path.join(dirpath, fn), root).replace(os.sep, "/"))
@@ -458,7 +493,9 @@ def do_build(root, ext_str, backend_wanted, reindex=False, explicit=None,
                 new_files[rel] = {"sha256": digest, "exts": list(exts), "meta": meta}
                 chunks.extend(file_chunks)
 
-        consistent = old_vec.get("backend") == backend and old_vec.get("model") == model
+        algo = algo_version()
+        consistent = (old_vec.get("backend") == backend and old_vec.get("model") == model
+                      and old_vec.get("algo") == algo)
         cache = old_vec.get("vectors", {}) if consistent else {}
         valid_ids = {c["id"] for c in chunks}
         cache = {k: v for k, v in cache.items() if k in valid_ids}
@@ -492,7 +529,8 @@ def do_build(root, ext_str, backend_wanted, reindex=False, explicit=None,
                 "files": new_files, "chunks": chunks,
             })
             save_json(l_path, lex)
-            save_json(v_path, {"backend": backend, "model": model, "dim": dim, "vectors": cache})
+            save_json(v_path, {"backend": backend, "model": model, "dim": dim,
+                               "algo": algo, "vectors": cache})
 
     summary = {"files": len(current), "chunks": len(chunks), "added": added,
                "changed": changed, "removed": removed, "reused": reused,
@@ -529,7 +567,7 @@ def file_signature(root, exts, follow_links=False):
     for dirpath, dirnames, filenames in os.walk(root, followlinks=follow_links):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".")]
         for fn in filenames:
-            if fn.startswith("."):
+            if fn.startswith(".") or fn in SKIP_FILES:
                 continue
             if os.path.splitext(fn)[1].lower() in exts:
                 full = os.path.join(dirpath, fn)
@@ -637,7 +675,10 @@ def cmd_ask(args):
             root = given
         else:
             die("未找到已初始化的文档库。请先在其顶层目录运行：kb.py init <顶层目录>")
-    sync = sync_index(root, args.index_dir, verbose=(args.verbose and not args.json))
+    if args.no_sync:
+        sync = {"dirty": False}
+    else:
+        sync = sync_index(root, args.index_dir, verbose=(args.verbose and not args.json))
     _, m_path, l_path, v_path, _ = index_paths(root, args.index_dir)
     manifest = load_json(m_path, None)
     if not manifest:
@@ -740,14 +781,36 @@ def cmd_ask(args):
 
 # ------------------------------------------------------------------ 命令实现
 
+def write_agent_entry(root):
+    """在 raw 根目录生成 AGENTS.md 发现入口；已存在非本工具文件时不覆盖。"""
+    path = os.path.join(root, "AGENTS.md")
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                head = f.read(256)
+        except OSError:
+            head = ""
+        if AGENTS_ENTRY_MARK not in head:
+            print(f"跳过：{path} 已存在且非 kb 生成的指针；请手动合并或删除后重试。")
+            return False
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(AGENTS_ENTRY)
+    print(f"发现入口：{path}")
+    return True
+
+
 def cmd_init(args):
     given = os.path.abspath(os.path.expanduser(args.root))
     root = given
     if not args.standalone:
-        found, _, manifest = locate_root(given)
+        found, _, manifest = locate_root(given, args.index_dir)
         if found and found != given:
             root = found
         elif found:
+            if args.agent_entry:
+                write_agent_entry(root)
+                print("库已初始化，仅刷新发现入口；索引未重建。")
+                return
             die("该库已初始化；如需重建请运行：kb.py build " + found)
     base, m_path, l_path, v_path, proto = index_paths(root, args.index_dir)
     os.makedirs(base, exist_ok=True)
@@ -755,10 +818,16 @@ def cmd_init(args):
         f.write(render_protocol(root, base))
     s = sync_index(root, args.index_dir, verbose=False, backend=args.backend,
                    ext=args.ext, reindex=True, follow_links=args.follow_links)
+    entry_ok = write_agent_entry(root) if args.agent_entry else False
     print(f"索引：{s['files']} 文件 · {s['chunks']} 块 · 后端 {s['backend']}{(' / ' + s['model']) if s['model'] else ''}")
     print(f"位置：{base}")
     print(f"协议：{proto}")
-    print("raw 目录内零新增文件；agent 会话开始先读上述协议文件。")
+    if entry_ok:
+        print("raw 目录内仅新增 AGENTS.md 指针（已排除索引）；agent 会话开始先读协议文件。")
+    elif args.agent_entry:
+        print("发现入口未生成（已存在同名手工文件）；agent 会话开始先读上述协议文件。")
+    else:
+        print("raw 目录内零新增文件；agent 会话开始先读上述协议文件。")
 
 
 def cmd_build(args):
@@ -1055,6 +1124,8 @@ def main():
     i.add_argument("--backend", choices=("auto", "hash", "st"), default="auto")
     i.add_argument("--follow-links", action="store_true", help="跟随符号链接目录（带环检测）")
     i.add_argument("--standalone", action="store_true", help="强制把该目录作为独立库，不向上定位")
+    i.add_argument("--agent-entry", action="store_true",
+                   help="在 raw 根目录生成 AGENTS.md 发现入口（默认关闭以保持零侵入；已初始化时仅刷新指针）")
     i.set_defaults(func=cmd_init)
 
     b = sub.add_parser("build", help="增量建索引（通常 ask 会自动完成）")
