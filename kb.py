@@ -30,7 +30,7 @@ from array import array
 from collections import Counter, defaultdict
 from datetime import date, datetime
 
-VERSION = "0.2.1"
+VERSION = "0.2.2"
 DEFAULT_EXTS = (".md", ".markdown", ".txt", ".text")
 DEFAULT_ST_MODEL = "BAAI/bge-small-zh-v1.5"
 DEFAULT_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章：{q}"
@@ -54,6 +54,7 @@ AGENTS_ENTRY = """# 文档库协议（指针，勿手改）
 kb protocol .                 # 打印协议全文（写作规范 + 问答协议 + 防幻觉规则）
 kb locate . --json            # 查看库根、索引目录、protocol 路径与作用域
 kb ask . "问题" --status active --json   # 统一检索入口，按 hits 片段作答并标注出处
+kb ask . "问题" --auto-init --json       # 若索引不存在则自动建库（本指针即库根标记）
 ```
 
 协议全文在独立索引目录（见 `kb locate . --json` 的 `protocol` 字段），本文件只是发现入口。
@@ -865,14 +866,53 @@ def query_index(index, query, topk=5, status="active", strict_status=False,
             "lex_ranked": lex_ranked, "vec_ranked": vec_ranked}
 
 
+def find_marked_root(start):
+    """从 start 向上找带 kb 指针（AGENTS.md/CLAUDE.md 含入口标记）的目录，用作自动建库的库根。"""
+    cur = os.path.abspath(os.path.expanduser(start))
+    while True:
+        for fn in ("AGENTS.md", "agents.md", "CLAUDE.md", "claude.md"):
+            p = os.path.join(cur, fn)
+            if os.path.exists(p):
+                try:
+                    with open(p, "r", encoding="utf-8", errors="replace") as f:
+                        if AGENTS_ENTRY_MARK in f.read(4096):
+                            return cur
+                except OSError:
+                    pass
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def auto_init(root, explicit=None):
+    """在带指针的库根上建首份索引 + 协议（供 ask --auto-init 自愈用）。"""
+    base, _, _, _, proto = index_paths(root, explicit)
+    os.makedirs(base, exist_ok=True)
+    with open(proto, "w", encoding="utf-8") as f:
+        f.write(render_protocol(root, base))
+    do_build(root, ",".join(DEFAULT_EXTS), "auto", reindex=True,
+             explicit=explicit, quiet=True)
+    return locate_root(root, explicit)
+
+
 def cmd_ask(args):
     given = os.path.abspath(os.path.expanduser(args.root))
     root, base, _ = locate_root(given, args.index_dir)
     if not root:
-        if args.index_dir:
-            root = given
-        else:
-            die("未找到已初始化的文档库。请先在其顶层目录运行：kb.py init <顶层目录>")
+        if args.auto_init or os.environ.get("KB_AUTO_INIT"):
+            marked = find_marked_root(given)
+            if marked:
+                auto_init(marked, args.index_dir)
+                root, base, _ = locate_root(given, args.index_dir)
+                if root and not args.json:
+                    print(f"[自动初始化] 库根 {marked}，已建索引", file=sys.stderr)
+        if not root:
+            if args.index_dir:
+                root = given
+            else:
+                die("未找到已初始化的文档库。请先在其顶层目录运行：kb.py init <顶层目录>"
+                    "（或加 --auto-init：库根已有 AGENTS.md 指针时自动建库）")
     if args.no_sync:
         sync = {"dirty": False}
     else:
@@ -1389,6 +1429,8 @@ def main():
     a.add_argument("--explain", action="store_true", help="打印两路召回明细")
     a.add_argument("--json", action="store_true", help="Agent 结构化输出")
     a.add_argument("--no-sync", action="store_true", help="跳过自动增量同步")
+    a.add_argument("--auto-init", action="store_true",
+                   help="库未初始化时，若向上找到带 kb 指针的目录则自动建库（也可 KB_AUTO_INIT=1）")
     a.add_argument("--verbose", action="store_true")
     a.set_defaults(func=cmd_ask)
 

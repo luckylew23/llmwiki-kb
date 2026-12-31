@@ -199,13 +199,14 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 | `--explain` | 打印两路召回明细 |
 | `--json` | Agent 结构化输出 |
 | `--no-sync` | 跳过自动增量同步（索引须已存在；省去全库 sha256 扫描） |
+| `--auto-init` | 库未初始化时，若向上找到带 kb 指针的目录则自动建库（也可 `KB_AUTO_INIT=1`） |
 | `--verbose` | 打印作用域与同步信息 |
 
 ### `--json` 输出契约
 
 ```json
 {
-  "version": "0.2.1",
+  "version": "0.2.2",
   "query": "代理认证",
   "root": "/Users/admin/Vault/Notebook",
   "scope": "",
@@ -320,6 +321,10 @@ v0.1.0 起守门改为「top3 最佳命中的查询词覆盖率 ≥ max(2, ⌈40
 `~/Vault/Notebook/artifacts/llmwiki-kb-方案评估.md`（完整性 / 有效性 / 易用性实测与改进优先级）。
 
 ---
+
+## 更新记录（0.2.2）
+
+- **`ask --auto-init`**：库未初始化（或索引被删）时，从当前目录向上找带 kb 指针（AGENTS.md/CLAUDE.md 含入口标记）的目录，自动建库后继续查询；找不到指针则维持报错、不会乱建库。实现「agent 首次打开库目录即可用、删缓存自愈」，用户零手动初始化。
 
 ## 更新记录（0.2.1）
 
