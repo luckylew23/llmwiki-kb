@@ -3,6 +3,7 @@
 
 用法：
   python3 tests/regression.py            # 完整跑一遍，不达标退出码 1
+  KB_REG_BACKEND=hash python3 tests/regression.py   # 强制词面后端（默认 auto）
   python3 tests/regression.py -v         # 打印每条用例明细
 
 夹具是确定性的（固定在 tests 内生成到临时目录），不依赖任何真实知识库。
@@ -161,17 +162,12 @@ CASES = [
 THRESHOLDS = {"recall": 0.85, "mrr": 0.75, "empty_acc": 1.0}
 
 
-def run_kb(raw, idx, query, *extra):
-    r = subprocess.run(
-        [sys.executable, KB, "ask", raw, query, "--index-dir", idx, "--json", *extra],
-        capture_output=True, text=True)
-    if r.returncode != 0:
-        raise RuntimeError(f"kb ask 失败: {r.stderr.strip()}")
-    return json.loads(r.stdout)
-
-
 def main():
     verbose = "-v" in sys.argv
+    # 进程内调用 kb API：模型只加载一次（CLI 每条查询一个子进程，st 后端要 ~10 分钟）
+    sys.path.insert(0, os.path.dirname(KB))
+    import kb as kblib
+
     raw = tempfile.mkdtemp(prefix="kb_reg_raw_")
     idx = tempfile.mkdtemp(prefix="kb_reg_idx_")
     try:
@@ -180,14 +176,16 @@ def main():
             os.makedirs(os.path.dirname(p), exist_ok=True)
             with open(p, "w", encoding="utf-8") as f:
                 f.write(content)
-        subprocess.run([sys.executable, KB, "init", raw, "--index-dir", idx,
-                        "--standalone"], check=True, capture_output=True)
+        backend = os.environ.get("KB_REG_BACKEND", "auto")
+        kblib.do_build(raw, ".md,.txt", backend, reindex=True, explicit=idx, quiet=True)
+        index = kblib.load_index(raw, explicit=idx)
+        print(f"夹具库：{len(index['chunks'])} 块 · 后端 {index['backend']}")
 
         hits_n, rr_sum, total_pos = 0, 0.0, 0
         empty_ok, total_neg = 0, 0
         failures = []
         for query, expect, note in CASES:
-            d = run_kb(raw, idx, query)
+            d = kblib.query_index(index, query, topk=5)
             if expect is None:
                 total_neg += 1
                 ok = d["empty"]

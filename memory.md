@@ -55,3 +55,25 @@
 - README 同步更新：存储布局、检索细节表新增「缓存/同步」两行、特点、ask 参数表、性能 FAQ、--no-sync FAQ、换模型 FAQ、改文档 FAQ、已知限制 P0-1/P0-3 标注已修；P0-2（min_vec 否决 BM25）仍未修。
 - 本轮改动（kb.py / README.md / memory.md）已于 `33cb49c` + `5202dd8` 提交并推送 main。
 
+
+## 真实库端到端验证（2026-12-31，未提交改动 kb.py / README.md）
+- 输入提示词：「用我本地知识库验证这个项目」。验证对象 = e78fc3d 之上的未提交改动（ST_REFUSE_COS=0.58 拒答门槛、HF 离线加载、hash/st 守门分流）+ 已提交的 vec.bin / serve / regression / lint --level / install 软链。
+- 通过项：py_compile；tests/regression.py 24/24（recall@5 / MRR / 拒答均 1.000）；doctor/stats 健康；旧格式 vec.json（内联向量，927d6a9 生成）首次 ask 自动迁移为 ids+vec.bin，检索正常；hash 后端真实库（337 文件/12910 块）全链路：相关查询 0.72s（此前 5.3s）、无关查询正确拒答、零变更零写盘 ✓；serve /health 正常（版本 0.2.0）；~/.local/bin/kb 已是软链。
+- 发现问题 1（可用性硬伤）：真实库索引 backend=st（今早 09:34 由另一沙箱会话构建，裸机无 sentence_transformers），`kb ask` 在编码查询时直接 RuntimeError 退出，且报错文案建议「改用 --backend hash」但 ask 子命令没有 --backend 参数——文案指向不存在的选项；lex 是唯一降级路径（实测可用），但用户不知道。serve 的 /ask 同样未捕获该异常直接 traceback。建议：ask 遇 st 缺失自动降级 lex 并打一行提示，或补 --backend 参数并改文案。
+- 发现问题 2（覆盖缺口）：本次未提交改动的核心分支（ST_REFUSE_COS、st 离线加载、st 守门分流）在本机无法执行——无 st 环境，回归夹具也是 hash 后端；st 路径完全未验证，合入前需在装 st 的环境跑一次。
+- 澄清（非回归）：commit message 里「lint 降噪」= 新增 --level/--limit 过滤参数；memory 早前列的「缺字段降 WARN」仍待落地，真实库 lint 仍为 ERROR 326 / WARN 39 / INFO 173（存量文档缺 status，按设计只报告）。
+- 复测命令备忘：hash 对照索引 `kb init ~/Vault/Notebook --backend hash --index-dir /tmp/kb_real_hash_idx`（用完可删）。
+
+## 修正落地（2026-12-31，v0.2.1，未提交）
+- 针对上节问题 1：query_index 中 hybrid 遇「st 索引 + 本机缺 st」自动降级纯词面检索（vec_ranked 置空、直接取 lex_ranked，守门走 lex_weak 分支），degrade_reason 随结果返回；sem 显式报错（点名要语义不静默降级）；ask --json 契约新增 "degraded" 字段（None 表示未降级），非 json 模式 stderr 打一行 [提示]；serve /ask 请求级异常改返回 JSON {"error":...}（HTTP 500）不再 traceback；load_st_model 报错文案修正（不再指向 ask 不存在的 --backend 参数）。
+- 验证：py_compile ✓、回归 24/24 ✓、真实库 st 索引 hybrid 降级返回正确 top1 且 stderr 有提示 ✓、sem 报错文案正确 ✓、serve /ask hybrid 带 degraded 字段且日志无 Traceback ✓、serve /ask sem 返回 JSON 500 ✓、hash 对照索引行为不变（degraded=None）✓。
+- 上节问题 2 仍未覆盖：ST_REFUSE_COS / st 离线加载 / st 守门分流需在装 sentence-transformers 的环境复跑后方可提交。
+
+## st 路径补验完成（2026-12-31 晚，v0.2.1 提交前）
+- 补齐上节"问题 2"：本机已装 sentence-transformers 6.3.0 + bge-small-zh-v1.5（HF 缓存 ~/.cache/huggingface/hub/models--BAAI--bge-small-zh-v1.5），st 路径全量实测通过：
+  - 回归 24/24（默认 auto=st；另跑 `KB_REG_BACKEND=hash` 对照也 24/24），recall@5 / MRR / 拒答均 1.000；进程内调用让耗时从 ~9 分钟降到 5 秒
+  - `ST_REFUSE_COS=0.58` 守门：真实库「曲奇/世界杯/微积分」正确拒答，「代理认证/高风险多久升级」正常返回；词面支持度改看 BM25 候选（`probe = lex_ranked[:5] if lex_ranked else ranked[:3]`）
+  - 离线加载：`_prefer_offline` 在首次 import sentence_transformers 前设 `HF_HUB_OFFLINE`（resolve_backend 与 load_st_model 两处），单次 ask ~3.9s（此前联网校验重试 74s）
+  - 降级路径复核：模拟无 st → hybrid 降级 lex + stderr [提示] + `degraded` 字段；`--mode sem` 报错退出且文案正确
+  - serve /ask 请求级异常返回 JSON 500（用户侧实现，复核通过）
+- 结论：v0.2.1 可提交（merge 双方改动：降级逻辑 + ST_REFUSE_COS + 离线加载 + 双后端回归）。

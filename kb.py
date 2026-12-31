@@ -30,7 +30,7 @@ from array import array
 from collections import Counter, defaultdict
 from datetime import date, datetime
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 DEFAULT_EXTS = (".md", ".markdown", ".txt", ".text")
 DEFAULT_ST_MODEL = "BAAI/bge-small-zh-v1.5"
 DEFAULT_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章：{q}"
@@ -38,6 +38,9 @@ HASH_DIM = 1024
 MAX_CHUNK_CHARS = 1000
 RRF_K = 60
 HASH_VEC_WEIGHT = 0.3
+# st 后端 hybrid 拒答门槛：词面覆盖率弱且 vec top1 余弦低于此值才拒答。
+# bge-small-zh 余弦分布压缩（实测无关 0.28~0.58 / 相关 0.62~0.84），0.30 太低会漏放无关查询。
+ST_REFUSE_COS = 0.58
 TOPIC_BOOST = 1.6
 SKIP_DIRS = {".git", ".obsidian", ".trash", "node_modules", "__pycache__", ".llmwiki"}
 VALID_STATUS = {"active", "draft", "deprecated"}
@@ -277,12 +280,31 @@ def algo_version():
 _ST_CACHE = {}
 
 
+def _model_cached(name):
+    """HF 本地缓存中是否已有该模型的快照（有则离线加载，跳过联网校验）。"""
+    hf_home = os.environ.get("HF_HOME") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or "~/.cache", "huggingface")
+    snap = os.path.join(os.path.expanduser(hf_home), "hub",
+                        "models--" + name.replace("/", "--"), "snapshots")
+    return os.path.isdir(snap) and bool(os.listdir(snap))
+
+
+def _prefer_offline(name):
+    """模型已缓存时先设离线环境变量，再触发任何 sentence-transformers 导入。
+    必须在首次 import 前调用（huggingface_hub 的离线开关在导入期固化）。"""
+    if name and _model_cached(name):
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+
+
 def load_st_model(name):
     if name not in _ST_CACHE:
+        _prefer_offline(name)
         try:
             from sentence_transformers import SentenceTransformer
         except ImportError:
-            raise RuntimeError("未安装 sentence-transformers；请 pip install sentence-transformers 或改用 --backend hash")
+            raise RuntimeError("未安装 sentence-transformers；请 pip install sentence-transformers，"
+                               "或检索时用 --mode lex 仅词面查询（ask 无 --backend 参数）")
         _ST_CACHE[name] = SentenceTransformer(name)
     return _ST_CACHE[name]
 
@@ -293,6 +315,7 @@ def resolve_backend(wanted):
     if wanted == "st":
         return "st", os.environ.get("KB_EMB_MODEL", DEFAULT_ST_MODEL)
     try:
+        _prefer_offline(os.environ.get("KB_EMB_MODEL", DEFAULT_ST_MODEL))
         import sentence_transformers  # noqa: F401
         return "st", os.environ.get("KB_EMB_MODEL", DEFAULT_ST_MODEL)
     except ImportError:
@@ -774,15 +797,25 @@ def query_index(index, query, topk=5, status="active", strict_status=False,
     lex_ranked, vec_ranked = [], []
     if mode in ("hybrid", "lex"):
         lex_ranked = bm25_rank(lex, tokenize(query), allowed, pool)
+    degrade_reason = None
     if mode in ("hybrid", "sem"):
-        qvec = encode_texts([query], backend, index["model"], is_query=True)[0]
-        vec_ranked = vec_rank(vecs, qvec, allowed, pool)
-
-    # hash 向量是词面随机投影、碰撞噪声大，hybrid 下给语义分支降权，让 BM25 真正兜底；
-    # st 真语义后端保持等权。
-    vec_weight = 1.0 if backend == "st" else HASH_VEC_WEIGHT
-    ranked = (lex_ranked if mode == "lex" else vec_ranked if mode == "sem"
-              else rrf_fuse(lex_ranked, vec_ranked, vec_weight=vec_weight))
+        try:
+            qvec = encode_texts([query], backend, index["model"], is_query=True)[0]
+            vec_ranked = vec_rank(vecs, qvec, allowed, pool)
+        except RuntimeError as e:
+            # 索引是 st 后端但本机缺 sentence-transformers：hybrid 的设计目标就是
+            # BM25 兜底，降级为纯词面检索继续用；sem 是用户点名要语义，保持报错。
+            if mode == "sem" or backend != "st":
+                raise
+            degrade_reason = ("st 后端索引但本机未安装 sentence-transformers，"
+                              "已降级为纯词面检索（等价 --mode lex）")
+            vec_ranked = []
+    if degrade_reason and mode == "hybrid":
+        ranked = lex_ranked
+    else:
+        vec_weight = 1.0 if backend == "st" else HASH_VEC_WEIGHT
+        ranked = (lex_ranked if mode == "lex" else vec_ranked if mode == "sem"
+                  else rrf_fuse(lex_ranked, vec_ranked, vec_weight=vec_weight))
     lex_rank_map = {i: r for r, (i, _) in enumerate(lex_ranked, 1)}
     vec_rank_map = {i: r for r, (i, _) in enumerate(vec_ranked, 1)}
 
@@ -792,14 +825,26 @@ def query_index(index, query, topk=5, status="active", strict_status=False,
     # 语义门槛只在纯 sem 模式生效；hybrid 下不得否决 BM25 兜底结果
     if mode == "sem" and vec_ranked and min_vec > 0 and vec_ranked[0][1] < min_vec:
         empty = True
-    if backend == "hash" and ranked:
+    if ranked:
         # 守门：top3 中最佳命中的查询词覆盖率须达标（短查询至少 2 个 token），
         # 避免「高风险多久升级」只命中一半却放行
         qtok = set(tokenize(query))
         need = max(2, math.ceil(len(qtok) * 0.4)) if len(qtok) > 2 else min(2, len(qtok))
-        best_hits = max(len(qtok & set(tokenize(search_text(chunks[i])))) for i, _ in ranked[:3])
-        if best_hits < need:
-            empty = True
+        # 词面支持度看 BM25 候选（词法属性，不该被融合顺序影响）；无词法命中时退回融合 top3
+        probe = lex_ranked[:5] if lex_ranked else ranked[:3]
+        best_hits = max(len(qtok & set(tokenize(search_text(chunks[i])))) for i, _ in probe)
+        lex_weak = best_hits < need
+        if backend == "hash":
+            # hash 向量是噪声，只看词面覆盖率
+            if lex_weak:
+                empty = True
+        else:
+            # st 真语义：词面弱（同义改写可救）且语义也弱才拒答。
+            # bge 余弦分布被压缩（实测无关 0.28~0.58 / 相关 0.62+），
+            # 不能沿用 min_vec=0.30，用独立的更高拒答门槛。
+            vec_weak = not vec_ranked or vec_ranked[0][1] < ST_REFUSE_COS
+            if lex_weak and vec_weak:
+                empty = True
     if not ranked:
         empty = True
 
@@ -816,6 +861,7 @@ def query_index(index, query, topk=5, status="active", strict_status=False,
                 "citation": f"[{c['path']}#L{c['line_start']}]",
             })
     return {"empty": empty, "hits": hits, "backend": backend,
+            "degraded": degrade_reason,
             "lex_ranked": lex_ranked, "vec_ranked": vec_ranked}
 
 
@@ -840,6 +886,8 @@ def cmd_ask(args):
                          scope=scope, mode=args.mode, min_vec=args.min_vec)
     empty, hits, backend = result["empty"], result["hits"], result["backend"]
     chunks = index["chunks"]
+    if result.get("degraded"):
+        print("[提示] " + result["degraded"], file=sys.stderr)
 
     if args.explain and not args.json:
         print("[词法 BM25 top5]")
@@ -855,6 +903,7 @@ def cmd_ask(args):
             "version": VERSION, "query": args.query, "root": root,
             "scope": scope, "backend": backend, "synced": sync["dirty"],
             "empty": empty, "hits": hits,
+            "degraded": result.get("degraded"),
         }, ensure_ascii=False, indent=2))
         return
 
@@ -925,12 +974,16 @@ def cmd_serve(args):
                     topk = int((qs.get("topk") or ["5"])[0])
                 except ValueError:
                     topk = 5
-                result = query_index(
-                    state["index"], q, topk=topk,
-                    status=(qs.get("status") or ["active"])[0],
-                    tag=(qs.get("tag") or [""])[0],
-                    scope=(qs.get("path") or [""])[0],
-                    mode=(qs.get("mode") or ["hybrid"])[0])
+                try:
+                    result = query_index(
+                        state["index"], q, topk=topk,
+                        status=(qs.get("status") or ["active"])[0],
+                        tag=(qs.get("tag") or [""])[0],
+                        scope=(qs.get("path") or [""])[0],
+                        mode=(qs.get("mode") or ["hybrid"])[0])
+                except Exception as e:  # 请求级异常返回 JSON 错误，不让线程 traceback
+                    self._send({"error": f"{type(e).__name__}: {e}"}, 500)
+                    return
                 result.pop("lex_ranked", None)
                 result.pop("vec_ranked", None)
                 self._send({"version": VERSION, "query": q, "root": root, **result})

@@ -60,7 +60,7 @@ flowchart LR
 | 词法 | BM25（k1=1.5, b=0.75）；目录主题词额外加权（TOPIC_BOOST=1.6） |
 | 向量 | 默认 `blake2b` 符号特征哈希（1024 维、零模型）；可选 `BAAI/bge-small-zh-v1.5` |
 | 融合 | RRF(k=60) 等权融合两路排名；`--mode hybrid\|lex\|sem` 可切换 |
-| 守门 | 语义余弦门槛（hash 0.08 / st 0.30）+ 查询词面 bigram 交集；不满足则 `empty=true` 拒答 |
+| 守门 | hash 后端：top3 查询词覆盖率门槛；st 后端：词面弱且 vec top1 余弦 < `ST_REFUSE_COS`(0.58) 才拒答；`--mode sem` 另有 `--min-vec` 余弦门槛（hash 0.08 / st 0.30） |
 | 过滤 | `status` / `tag` / `path` 前缀；子目录执行时自动把当前目录设为作用域 |
 | 出处 | 每条命中带 `[相对路径#L起始行]`、`heading_path`、`topic_path`、两路排名 |
 | 缓存 | 块 ID = `路径#起始行#内容指纹(12位)`，指纹覆盖 `search_text`（含 `topic_path`/`heading_path`/`text`）；`vec.json` 另存 `algo` 指纹（编码常量 + 固定探针编码结果），算法一变自动全量失效 |
@@ -144,6 +144,8 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 
 换模型/维度只重算 `vec.json`，检索命令与协议不变。本地运行模型可避免内网 SSO 代理导致的 407。
 
+模型下载到 HF 缓存（`~/.cache/huggingface/hub/models--BAAI--bge-small-zh-v1.5`，约 100MB）。首次下载完成后 kb 自动走离线加载（设 `HF_HUB_OFFLINE`），避免内网/被墙环境下每次查询联网校验重试白耗几十秒；单次 `kb ask` 约 4 秒（主要是 torch 加载），高频使用建议 `kb serve` 常驻。
+
 ### 环境变量与配置
 
 | 变量 | 作用 |
@@ -203,7 +205,7 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 
 ```json
 {
-  "version": "0.2.0",
+  "version": "0.2.1",
   "query": "代理认证",
   "root": "/Users/admin/Vault/Notebook",
   "scope": "",
@@ -275,6 +277,9 @@ updated: 2026-12-20
 
 其他 agent 的发现路径：库根指针（自动）→ 宿主级注入（跨 cwd 兜底）→ 显式 `kb protocol <root>` / `kb locate <root> --json`（已知 `kb` 命令时）。`AGENTS.md` 会被 Obsidian 显示为笔记、被 github-sync 同步到其他机器（clone 后自动可发现，属净收益）。Claude Code 可在库根软链 `CLAUDE.md` → `AGENTS.md`（同样已在排除名单）。
 
+**Q：索引是 st 后端，但这台机器没装 sentence-transformers？**
+v0.2.1 起 `ask` 的 hybrid 模式会自动降级为纯词面检索（等价 `--mode lex`），stderr 打一行 `[提示]`，`--json` 输出带 `"degraded"` 字段；`kb serve` 的 `/ask` 同样降级并透传该字段，请求级异常返回 JSON `{"error": ...}`（HTTP 500）而不是断连。`--mode sem` 是显式要语义，保持报错并提示安装方式（`ask` 没有 `--backend` 参数，早前报错文案已修正）。
+
 **Q：每次问要多久？**
 v0.2.0 起向量改存 `vec.bin`（float32 二进制行 + memoryview 零拷贝读取），337 文件 / 12910 块实测单次 `ask` 从 4.7s 降到约 1.0s。剩余开销主要是 `sync_index` 全量 sha256 扫描与 manifest/lex 两个 JSON 的反序列化；批量或只读场景可用 `--no-sync`，或常驻 `kb serve`（启动时加载一次，之后每请求零同步）。文件数上万仍会线性劣化，不适合大规模库。
 
@@ -316,6 +321,12 @@ v0.1.0 起守门改为「top3 最佳命中的查询词覆盖率 ≥ max(2, ⌈40
 
 ---
 
+## 更新记录（0.2.1）
+
+- **st 后端守门**：bge 余弦分布被压缩（实测无关 0.28~0.58 / 相关 0.62~0.84），原 `min_vec=0.30` 形同虚设；hybrid 改「词面覆盖率弱 且 vec top1 < `ST_REFUSE_COS`(0.58)」才拒答，词法支持度改看 BM25 候选（不受融合顺序影响）。
+- **离线加载**：模型已缓存时自动设 `HF_HUB_OFFLINE`/`TRANSFORMERS_OFFLINE`（须在 import 前），修复内网/被墙环境每次查询联网校验重试导致单次 ask 从 4s 飙到 70s 的问题。
+- **回归基准提速**：改进程内调用，9 分钟 → 5 秒。
+
 ## 已知限制与改进路线
 
 基于 2026-12-30 实测（337 文件 / 12896 块）确认：
@@ -328,7 +339,7 @@ v0.1.0 起守门改为「top3 最佳命中的查询词覆盖率 ≥ max(2, ⌈40
 **P1 有效性**
 4. ~~hash 后端下 RRF 两路等权，语义分支常为噪声~~ **已修（v0.1.0）**：hash 后端 vec 分支 RRF 降权 0.3（`HASH_VEC_WEIGHT`），st 真语义后端保持等权；实测「代理认证」hybrid top3 恢复为 BM25 #1/#2/#3，不再被 vec 噪声顶替。
 5. ~~守门太粗，存在假阳性~~ **已修（v0.1.0）**：守门改查询词覆盖率（top3 最佳命中须覆盖 ≥ max(2, ⌈40%⌉) 个查询 token）；注意闸门是整体放行，top-k 内仍可能有低质片段，根治需重排（见下）。
-6. ~~建回归基准~~ **已修（v0.2.0）**：`tests/regression.py` 24 条用例（18 命中 / 6 拒答守门），合成夹具库固定跑 recall@5 / MRR / 拒答正确率，阈值不达标退出码 1。
+6. ~~建回归基准~~ **已修（v0.2.0/0.2.1）**：`tests/regression.py` 24 条用例（18 命中 / 6 拒答守门），进程内调用 API（模型只加载一次，hash/st 双后端各跑一遍，`KB_REG_BACKEND=hash` 切换），固定阈值 recall@5 / MRR / 拒答正确率，不达标退出码 1。
 7. ~~索引改二进制存储~~ **已修（v0.2.0）**：`vec.json` 内联浮点改 `vec.bin`（标准库 `array('f')` 定长行），读取 memoryview 零拷贝；旧格式自动迁移，单次 ask 4.7s → 1.0s。manifest/lex 仍为 JSON（约 19MB），是下一步优化对象。
 
 **P2 易用性**
