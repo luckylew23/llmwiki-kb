@@ -59,7 +59,7 @@ flowchart LR
 | 分词 | 英文/数字整词 + 中文 bigram（单字兜底），大小写归一 |
 | 词法 | BM25（k1=1.5, b=0.75）；目录主题词额外加权（TOPIC_BOOST=1.6） |
 | 向量 | 默认 `blake2b` 符号特征哈希（1024 维、零模型）；可选 `BAAI/bge-small-zh-v1.5` |
-| 融合 | RRF(k=60) 等权融合两路排名；`--mode hybrid\|lex\|sem` 可切换 |
+| 融合 | 策略层：`--mode auto`（默认）由 `classify_query` 预分析定权 → `adaptive_fuse` 加权 RRF + 冠军保护；`hybrid`（等权 RRF）/`lex`/`sem` 可显式切换。查询侧停用词清洗（不动索引与守门） |
 | 守门 | hash 后端：top3 查询词覆盖率门槛；st 后端：词面弱且 vec top1 余弦 < `ST_REFUSE_COS`(0.58) 才拒答；`--mode sem` 另有 `--min-vec` 余弦门槛（hash 0.08 / st 0.30） |
 | 过滤 | `status` / `tag` / `path` 前缀；子目录执行时自动把当前目录设为作用域 |
 | 出处 | 每条命中带 `[相对路径#L起始行]`、`heading_path`、`topic_path`、两路排名 |
@@ -194,7 +194,7 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 | `--tag TAG` | 按 front matter `tags` 过滤 |
 | `--path 项目管理/` | 限定目录前缀（含递归子目录），覆盖自动作用域 |
 | `--no-scope` | 关闭自动目录作用域，全库检索 |
-| `--mode hybrid\|lex\|sem` | 选择融合 / 纯词法 / 纯向量 |
+| `--mode auto\|hybrid\|lex\|sem` | 检索策略：自适应（默认）/ 等权融合 / 纯词法 / 纯语义 |
 | `--min-vec F` | 语义余弦门槛，0 关闭（hash 默认 0.08 / st 默认 0.30） |
 | `--explain` | 打印两路召回明细 |
 | `--json` | Agent 结构化输出 |
@@ -294,6 +294,12 @@ v0.2.0 起向量改存 `vec.bin`（float32 二进制行 + memoryview 零拷贝�
 **Q：`empty=false` 但结果跑题？**
 v0.1.0 起守门改为「top3 最佳命中的查询词覆盖率 ≥ max(2, ⌈40%⌉)」，「高风险多久升级」类只命中一半的查询会被拒答。但守门是整体闸门不是逐条过滤：闸门放行后，top-k 内仍可能混入只靠常见词（如「怎么办」）上榜的片段。建议人工核对 `hits` 的 `text` 与 `bm25_rank`，或用 `--mode lex` + `--explain` 复核。
 
+**Q：`--mode auto` 是怎么决策的？**
+先做查询侧停用词清洗（只动查询分词，不动索引与守门标定），再由 `classify_query` 预分析问题类型：含编号/型号词，或词表内命中以罕见词面为主 → 偏 BM25（w=1.0/0.35）；词表内以常见词为主的长问句，或查询词根本不在词表（多为口语改写）→ 偏语义（w=0.45/1.0）；其余均衡（0.75/0.75）。st 后端 vec top1 余弦 < 0.60 时语义路再降权一半；融合用加权 RRF + 冠军保护（单路第 1 名若另一路看不见，补回被平均化吃掉的领先优势）。`--json` 的 `adaptive` 字段给出本次权重与理由，可解释排序依据。
+
+**Q：作用域内没搜到，但要手动 `--no-scope` 太麻烦？**
+v0.3.0 起自动放宽：子目录作用域内 `empty` 时内核自动全库重查一次，`--json` 的 `scope_fallback` 记录原作用域，文本模式打一行提示；显式 `--path` 不放宽（尊重点名意图）。
+
 **Q：哈希向量能理解同义词/口语改写吗？**
 不能。它是词面分布的随机投影（1024 维，本库词表 90774 token，负载因子 88.6，碰撞高），实测口语改写查询会把无关片段拉进 top3。要语义召回请 `pip install sentence-transformers && kb build <root> --reindex`。
 
@@ -322,6 +328,13 @@ v0.1.0 起守门改为「top3 最佳命中的查询词覆盖率 ≥ max(2, ⌈40
 `~/Vault/Notebook/artifacts/llmwiki-kb-方案评估.md`（完整性 / 有效性 / 易用性实测与改进优先级）。
 
 ---
+
+## 更新记录（0.3.0）
+
+- **检索能力分层**：BM25 词面（`bm25_rank`）/ 向量语义（`vec_rank`）/ 等权 RRF（`rrf_fuse`）/ 加权 RRF + 冠军保护（`adaptive_fuse`）/ 同文档限块（`MAX_HITS_PER_PATH=2`）拆成独立原语，由策略层按问题类型选择与组合（`STRATEGIES`）。
+- **`--mode auto`（新默认）**：`query_tokens` 查询侧停用词清洗 + `classify_query` 预分析定权 + 语义置信调制（vec top1 < 0.60 时 w_vec×0.5）。真实库 16 题 A/B：hit@1 69%→88%，MRR 0.81→0.91，hit@3/5 持平 94%，回归用例全满分。
+- **作用域自动放宽**：自动作用域内无结果时全库重查，`scope_fallback` 记录原作用域；显式 `--path` 不放宽。
+- **协议 v0.3.0**：新增「问题预分析与检索适配」决策表（六场景 × 参数配方 × 语义化回答规则），agent 侧二次适配与内核 auto 策略互补。
 
 ## 更新记录（0.2.4）
 

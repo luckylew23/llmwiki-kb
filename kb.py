@@ -30,7 +30,7 @@ from array import array
 from collections import Counter, defaultdict
 from datetime import date, datetime
 
-VERSION = "0.2.4"
+VERSION = "0.3.0"
 DEFAULT_EXTS = (".md", ".markdown", ".txt", ".text")
 DEFAULT_ST_MODEL = "BAAI/bge-small-zh-v1.5"
 DEFAULT_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章：{q}"
@@ -41,6 +41,17 @@ HASH_VEC_WEIGHT = 0.3
 # st 后端 hybrid 拒答门槛：词面覆盖率弱且 vec top1 余弦低于此值才拒答。
 # bge-small-zh 余弦分布压缩（实测无关 0.28~0.58 / 相关 0.62~0.84），0.30 太低会漏放无关查询。
 ST_REFUSE_COS = 0.58
+# v0.3.0 自适应检索：查询侧停用词（只清洗查询分词，不动索引、不动守门标定）
+QUERY_STOP_WORDS = ("我的", "我们", "你们", "请问", "一下", "麻烦", "是多少", "多少",
+                    "什么", "怎么", "怎样", "怎么样", "哪些", "哪个", "为什么",
+                    "如何", "是不是", "有没有", "是否", "应该", "可以", "需要",
+                    "告诉我", "帮我", "查一下")
+QUERY_STOP_CHARS = set("的吗呢吧啊嘛呀哦哟")
+_QUERY_STOP_RE = re.compile("|".join(re.escape(w) for w in
+                                     sorted(QUERY_STOP_WORDS, key=len, reverse=True)))
+MAX_HITS_PER_PATH = 2        # 同一文档最多占据 top-k 的块数，防单文档霸榜挤掉其他文档
+CHAMPION_MIN_OTHER_RANK = 8  # 冠军保护：另一路排名 ≥ 此值（或未进池）视为“看不见”
+AUTO_SEM_CONF = 0.60         # auto 模式语义置信线：vec top1 余弦低于此值时语义降权
 # 自适应同步：文件数超过此值时，自动改用 stat(mtime_ns+size) 预筛，只对候选文件算 sha256
 AUTO_META_FILES = 2000
 TOPIC_BOOST = 1.6
@@ -249,6 +260,42 @@ def tokenize(text):
         else:
             tokens.extend(s[i:i + 2] for i in range(len(s) - 1))
     return tokens
+
+
+_ID_TOKEN_RE = re.compile(r"[a-z0-9_]*\d[a-z0-9_]*")
+
+
+def query_tokens(query):
+    """查询侧清洗：去掉口语冗词（我的/多少/怎么办…），只影响 BM25 查询分词；
+    索引分词与守门（仍用 tokenize(query) 原始分词）不受影响。清洗后为空则回退原始分词。"""
+    raw = tokenize(query)
+    q = _QUERY_STOP_RE.sub(" ", query)
+    q = "".join(ch for ch in q if ch not in QUERY_STOP_CHARS)
+    toks = tokenize(q) if q.strip() else []
+    return toks or raw
+
+
+def classify_query(query, lex, n_chunks):
+    """问题预分析（策略层的“选择”依据）：按类型给两路召回定权。
+    含编号/型号词，或词表内 token 以罕见词面为主 → 偏 BM25；词表内 token 以常见词为主
+    或查询词根本不在词表（多为口语改写）→ 偏语义；其余均衡。
+    词表外 bigram（跨字噪声，df=0）不参与罕见比——它们对 BM25 无贡献，不是词面意图的证据。"""
+    toks = query_tokens(query)
+    id_toks = [t for t in toks if _ID_TOKEN_RE.fullmatch(t) and len(t) >= 2]
+    if id_toks:
+        return 1.0, 0.35, f"含编号/型号词（{id_toks[0]}），偏词面"
+    matched = [t for t in toks if lex["postings"].get(t)]
+    if matched:
+        rare_df = max(3, n_chunks // 1000)
+        rare = [t for t in matched if len(lex["postings"][t]) <= rare_df]
+        ratio = len(rare) / len(matched)
+        if ratio >= 0.7:
+            return 1.0, 0.35, "罕见词面锚点（精确术语查询），偏词面"
+        if len(toks) >= 4 and ratio <= 0.3:
+            return 0.45, 1.0, "常见词组合（口语/概念型），偏语义"
+    elif toks:
+        return 0.45, 1.0, "查询词不在词表（口语改写），偏语义"
+    return 0.75, 0.75, "均衡融合"
 
 
 def hash_embedding(text, dim=HASH_DIM):
@@ -756,6 +803,33 @@ def rrf_fuse(lex_ranked, vec_ranked, k=RRF_K, vec_weight=1.0):
     return sorted(scores.items(), key=lambda x: -x[1])
 
 
+def adaptive_fuse(lex_ranked, vec_ranked, w_lex, w_vec, k=RRF_K):
+    """加权 RRF + 冠军保护：某路第 1 名若另一路“看不见”（排名 ≥ CHAMPION_MIN_OTHER_RANK
+    或未进池），补回被 RRF 平均化吃掉的领先优势，防单路强信号被平庸双命中反超。"""
+    scores = defaultdict(float)
+    for rank, (i, _) in enumerate(lex_ranked, 1):
+        scores[i] += w_lex / (k + rank)
+    for rank, (i, _) in enumerate(vec_ranked, 1):
+        scores[i] += w_vec / (k + rank)
+    lex_map = {i: r for r, (i, _) in enumerate(lex_ranked, 1)}
+    vec_map = {i: r for r, (i, _) in enumerate(vec_ranked, 1)}
+    if lex_ranked and w_lex >= 0.5 and vec_map.get(lex_ranked[0][0], k) >= CHAMPION_MIN_OTHER_RANK:
+        scores[lex_ranked[0][0]] += 0.8 * w_lex / (k + 1)
+    if vec_ranked and w_vec >= 0.5 and lex_map.get(vec_ranked[0][0], k) >= CHAMPION_MIN_OTHER_RANK:
+        scores[vec_ranked[0][0]] += 0.8 * w_vec / (k + 1)
+    return sorted(scores.items(), key=lambda x: -x[1])
+
+
+# 策略层：检索能力的“搭配菜单”——同一批原语（bm25_rank / vec_rank / rrf_fuse /
+# adaptive_fuse），按问题类型选择或组合；auto 为默认，由 classify_query 自动定权。
+STRATEGIES = {
+    "auto": "自适应（默认）：classify_query 预分析 → 加权 RRF + 冠军保护 + 限块",
+    "hybrid": "等权 RRF 混合：两路兜底的经典行为",
+    "lex": "纯 BM25 词面：编号/型号/代码/术语等精确 token 查询",
+    "sem": "纯向量语义：口语描述/概念/同义改写查询",
+}
+
+
 def status_allowed(meta, wanted, strict=False):
     """默认 --status active 语义：排除 deprecated/draft，未标注视为有效。"""
     s = (meta.get("status") or "").lower()
@@ -807,8 +881,8 @@ def load_index(root, explicit=None):
 
 
 def query_index(index, query, topk=5, status="active", strict_status=False,
-                tag="", scope="", mode="hybrid", min_vec=None):
-    """对已加载索引执行一次混合检索，返回结构化结果（不含 version/root/synced）。"""
+                tag="", scope="", mode="auto", min_vec=None):
+    """按策略（mode）对已加载索引执行一次检索，返回结构化结果（不含 version/root/synced）。"""
     chunks, lex, vecs = index["chunks"], index["lex"], index["vecs"]
     backend = index["backend"]
 
@@ -824,28 +898,43 @@ def query_index(index, query, topk=5, status="active", strict_status=False,
         allowed.add(i)
 
     pool = max(topk * 4, 20)
+    qtoks = query_tokens(query)  # BM25 用清洗后的查询词；守门仍用原始分词
     lex_ranked, vec_ranked = [], []
-    if mode in ("hybrid", "lex"):
-        lex_ranked = bm25_rank(lex, tokenize(query), allowed, pool)
+    if mode in ("hybrid", "lex", "auto"):
+        lex_ranked = bm25_rank(lex, qtoks, allowed, pool)
     degrade_reason = None
-    if mode in ("hybrid", "sem"):
+    if mode in ("hybrid", "sem", "auto"):
         try:
             qvec = encode_texts([query], backend, index["model"], is_query=True)[0]
             vec_ranked = vec_rank(vecs, qvec, allowed, pool)
         except RuntimeError as e:
-            # 索引是 st 后端但本机缺 sentence-transformers：hybrid 的设计目标就是
+            # 索引是 st 后端但本机缺 sentence-transformers：hybrid/auto 的设计目标就是
             # BM25 兜底，降级为纯词面检索继续用；sem 是用户点名要语义，保持报错。
             if mode == "sem" or backend != "st":
                 raise
             degrade_reason = ("st 后端索引但本机未安装 sentence-transformers，"
                               "已降级为纯词面检索（等价 --mode lex）")
             vec_ranked = []
-    if degrade_reason and mode == "hybrid":
+    adaptive = None
+    if degrade_reason and mode in ("hybrid", "auto"):
         ranked = lex_ranked
     else:
         vec_weight = 1.0 if backend == "st" else HASH_VEC_WEIGHT
-        ranked = (lex_ranked if mode == "lex" else vec_ranked if mode == "sem"
-                  else rrf_fuse(lex_ranked, vec_ranked, vec_weight=vec_weight))
+        if mode == "lex":
+            ranked = lex_ranked
+        elif mode == "sem":
+            ranked = vec_ranked
+        elif mode == "auto":
+            w_lex, w_vec, why = classify_query(query, lex, len(chunks))
+            if backend == "st" and vec_ranked and vec_ranked[0][1] < AUTO_SEM_CONF:
+                w_vec *= 0.5
+                why += "；语义置信低，语义降权"
+            if backend != "st":
+                w_vec *= HASH_VEC_WEIGHT
+            ranked = adaptive_fuse(lex_ranked, vec_ranked, w_lex, w_vec)
+            adaptive = {"w_lex": round(w_lex, 3), "w_vec": round(w_vec, 3), "reason": why}
+        else:
+            ranked = rrf_fuse(lex_ranked, vec_ranked, vec_weight=vec_weight)
     lex_rank_map = {i: r for r, (i, _) in enumerate(lex_ranked, 1)}
     vec_rank_map = {i: r for r, (i, _) in enumerate(vec_ranked, 1)}
 
@@ -880,18 +969,25 @@ def query_index(index, query, topk=5, status="active", strict_status=False,
 
     hits = []
     if not empty:
-        for rank, (i, score) in enumerate(ranked[:topk], 1):
+        # 同文档限块：排名不变，只裁剪展示集合，让 top-k 覆盖更多文档
+        per_path = defaultdict(int)
+        for i, score in ranked:
             c = chunks[i]
+            if per_path[c["path"]] >= MAX_HITS_PER_PATH:
+                continue
+            per_path[c["path"]] += 1
             hits.append({
-                "rank": rank, "path": c["path"], "line_start": c["line_start"],
+                "rank": len(hits) + 1, "path": c["path"], "line_start": c["line_start"],
                 "line_end": c["line_end"], "heading_path": c["heading_path"],
                 "topic_path": c["topic_path"], "text": c["text"],
                 "score": round(score, 6),
                 "bm25_rank": lex_rank_map.get(i), "vec_rank": vec_rank_map.get(i),
                 "citation": f"[{c['path']}#L{c['line_start']}]",
             })
+            if len(hits) >= topk:
+                break
     return {"empty": empty, "hits": hits, "backend": backend,
-            "degraded": degrade_reason,
+            "degraded": degrade_reason, "adaptive": adaptive,
             "lex_ranked": lex_ranked, "vec_ranked": vec_ranked}
 
 
@@ -956,9 +1052,18 @@ def cmd_ask(args):
     if not index:
         die("索引构建失败，请运行：kb.py build " + root)
     scope = resolve_scope(root, given, args)
+    auto_scoped = bool(scope) and not args.path and not args.no_scope
     result = query_index(index, args.query, topk=args.topk, status=args.status,
                          strict_status=args.strict_status, tag=args.tag,
                          scope=scope, mode=args.mode, min_vec=args.min_vec)
+    scope_fallback = None
+    if result["empty"] and auto_scoped:
+        # 作用域内无结果自动放宽到全库重查一次；原作用域记入 scope_fallback 供标注来源
+        scope_fallback = scope
+        scope = ""
+        result = query_index(index, args.query, topk=args.topk, status=args.status,
+                             strict_status=args.strict_status, tag=args.tag,
+                             scope="", mode=args.mode, min_vec=args.min_vec)
     empty, hits, backend = result["empty"], result["hits"], result["backend"]
     chunks = index["chunks"]
     if result.get("degraded"):
@@ -978,12 +1083,15 @@ def cmd_ask(args):
             "version": VERSION, "query": args.query, "root": root,
             "scope": scope, "backend": backend, "synced": sync["dirty"],
             "empty": empty, "hits": hits,
-            "degraded": result.get("degraded"),
+            "degraded": result.get("degraded"), "adaptive": result.get("adaptive"),
+            "scope_fallback": scope_fallback,
         }, ensure_ascii=False, indent=2))
         return
 
     if scope and args.verbose:
         print(f"[scope: {scope}/]")
+    if scope_fallback:
+        print(f"[作用域 {scope_fallback}/ 内无结果，已自动放宽到全库]")
     if empty:
         print("文档库中没有相关内容。")
         return
@@ -1055,7 +1163,7 @@ def cmd_serve(args):
                         status=(qs.get("status") or ["active"])[0],
                         tag=(qs.get("tag") or [""])[0],
                         scope=(qs.get("path") or [""])[0],
-                        mode=(qs.get("mode") or ["hybrid"])[0])
+                        mode=(qs.get("mode") or ["auto"])[0])
                 except Exception as e:  # 请求级异常返回 JSON 错误，不让线程 traceback
                     self._send({"error": f"{type(e).__name__}: {e}"}, 500)
                     return
@@ -1071,7 +1179,7 @@ def cmd_serve(args):
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"kb serve http://{args.host}:{args.port} · 库 {root}", flush=True)
-    print("路由：GET /ask?q=问题&topk=5&mode=hybrid · /stats · /reload · /health（Ctrl-C 退出）", flush=True)
+    print("路由：GET /ask?q=问题&topk=5&mode=auto · /stats · /reload · /health（Ctrl-C 退出）", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -1365,7 +1473,7 @@ AGENTS_TEMPLATE = """# 文档库协议（轻量 llmwiki）v{version}
 
 ```bash
 kb init <顶层目录>                       # 首次：外部建索引 + 生成本协议，raw 内零新增
-kb ask <任意目录> "问题" --status active  # 自动向上定位库根与目录作用域，混合检索
+kb ask <任意目录> "问题" --status active  # 自动向上定位库根与目录作用域，自适应检索
 kb ask . "问题" --json                   # Agent 结构化调用（推荐）
 kb topics <root>                         # 查看主题目录树
 kb lint <root>                           # 只读体检（分级）
@@ -1377,6 +1485,25 @@ kb watch <root>                          # 可选常驻监听
   可用 `--no-scope` 或 `--path /` 放宽到全库，或 `kb locate .` 查看解析结果。
 - `--status active` 默认语义为「排除 `deprecated`/`draft`，未标注视为有效」；严格匹配用 `--strict-status`。
 - `--index-dir` 或 `KB_INDEX_DIR` 覆盖索引位置；`KB_EMB_MODEL` 覆盖语义模型；换模型须 `build --reindex`。
+
+## 问题预分析与检索适配（v0.3.0）
+
+内核把检索能力拆成可独立调用的原语：BM25 词面（`bm25_rank`）、向量语义（`vec_rank`）、
+等权 RRF 混合（`rrf_fuse`）、加权 RRF + 冠军保护（`adaptive_fuse`）、同文档限块、
+作用域自动放宽。`--mode auto`（默认）先做查询侧停用词清洗与类型预分析，自动定权与组合。
+agent 侧再按下表做二次适配——预分析问题类型 → 选方法与参数 → 语义化回答：
+
+| 场景 | 识别信号 | 建议调用 | 回答策略 |
+| --- | --- | --- | --- |
+| 精确字段/术语 | 编号、型号、药名、代码等硬 token | `--mode auto --topk 3`；query 只留术语，不带「我的/多少」等冗词 | 命中即答，直接引用行 |
+| 口语/概念/因果 | 「为什么/怎么/是不是」、长问句 | `--mode auto --topk 8` | 融合 top-k 多片段作答，逐条标注出处 |
+| 我的/个人档案 | 「我的」+ 个人数据 | 先 `--path 个人`，再不行 `--no-scope` | 区分个人文档与公开资料，注明来源主题 |
+| 跨主题对比 | 「A 和 B 对比/哪个/演进」 | 每个主题目录各查一次 `--path <主题>` | 并列对比，各自标注出处 |
+| 验证/辟谣 | 「有没有/是否取消/是否存在」 | `--mode auto --topk 8` | `empty=true` 就如实答无，禁止推测补全 |
+| 多跳推理 | 需串联两条以上事实 | 拆成 2–3 个子查询分别 ask | 汇总证据链，各标出处 |
+
+语义化回答规则：只基于 `hits`；`scope_fallback` 非空说明原作用域内无结果、命中来自其他主题；
+`adaptive` 字段给出本次两路权重与预分析理由，可据此解释排序依据。
 
 ## 主题分类与写作规范
 
@@ -1403,7 +1530,8 @@ updated: 2026-12-20
 1. 会话开始读本文件；检索固定执行 `kb ask <当前目录> "问题" --status active --json`，不要临时写检索代码。
 2. 只基于 `hits` 中的片段作答；每个结论后标注 `[相对路径#L起始行]`。
 3. `empty=true` 或片段不足时回答「文档库中没有相关内容」，禁止推测或补全。
-4. 若会话已选定子目录作用域，先在该范围内检索；无结果时询问用户是否放宽到全库，并标注结果来自其他主题。
+4. 若会话已选定子目录作用域，先在该范围内检索；内核在作用域内无结果时会自动放宽到全库重查
+   （JSON `scope_fallback` 记录原作用域），回答时标注结果来自其他主题。
 5. 冲突裁决：`status=active` 优先 → `updated` 最新 → 有明确 `owner` 的优先。
 6. 不直接修改 raw 文件；只输出修改建议，由人 review 后手工入库。
 
@@ -1450,7 +1578,7 @@ def main():
     b.add_argument("--reindex", action="store_true", help="忽略指纹全量重建")
     b.set_defaults(func=cmd_build)
 
-    a = sub.add_parser("ask", help="自动定位 + 自动同步 + 混合检索")
+    a = sub.add_parser("ask", help="自动定位 + 自动同步 + 自适应检索")
     a.add_argument("root", help="顶层库根或任意子目录（传 . 即当前目录）")
     a.add_argument("query")
     add_index_dir(a)
@@ -1460,7 +1588,8 @@ def main():
     a.add_argument("--tag", default="")
     a.add_argument("--path", default="", help="限定目录前缀（含递归子目录），覆盖自动作用域")
     a.add_argument("--no-scope", action="store_true", help="关闭自动目录作用域，全库检索")
-    a.add_argument("--mode", choices=("hybrid", "lex", "sem"), default="hybrid")
+    a.add_argument("--mode", choices=tuple(STRATEGIES), default="auto",
+                   help="检索策略：auto(默认,预分析自适应)/hybrid(等权RRF)/lex(纯BM25)/sem(纯语义)")
     a.add_argument("--snippet", type=int, default=220)
     a.add_argument("--min-vec", type=float, default=None, help="语义余弦门槛，0 关闭")
     a.add_argument("--explain", action="store_true", help="打印两路召回明细")

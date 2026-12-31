@@ -1,5 +1,18 @@
 # llmwiki-kb 项目记忆
 
+## v0.3.0 自适应检索层（2027-01-01，本轮改动，待提交）
+- 触发：用户要求「代码自动适配问题类型」（m00131）→「预分析+分场景参数+语义化回答」（m00170）→「检索能力拆成模块/函数按场景搭配」（m00175）。设计：能力层原语 + 策略层 auto 默认 + 协议层决策表。
+- 实测驱动（2026-12-31，16 题三模式评测 /tmp/kb_eval/results.json）：sem hit@1=81% 主力，hybrid RRF(k=60) 分数挤 0.029~0.033 会稀释单路冠军（3 道口语题从第1被挤到第2），lex 对「我的/多少」类口语冗词极脆弱，同文档限块前 8 条命中常被单文件占满。
+- 改动（kb.py）：
+  - 新常量 `QUERY_STOP_WORDS/_STOP_CHARS/_QUERY_STOP_RE`（查询侧停用词）、`MAX_HITS_PER_PATH=2`、`CHAMPION_MIN_OTHER_RANK=8`、`AUTO_SEM_CONF=0.60`。
+  - 新函数：`query_tokens()`（只洗查询分词，不动索引与守门 raw 标定）；`classify_query(tokens, lex, ndocs)`→(w_lex,w_vec,reason)，按编号/型号词、词表内罕见比（df=0 的噪声 bigram 不参与）、全词表外判定三档权重；`adaptive_fuse()` 加权 RRF + 冠军保护（单路第1另一路排名≥8或未进池→补 0.8*w/(k+1)）；`STRATEGIES` 字典；`query_index` mode 默认 auto 编排 + 置信调制（st 后端 vec top1 cos<0.60 时 w_vec×0.5）+ hits 同文档限块，返回带 `adaptive` 元数据。
+  - `cmd_ask`：自动作用域空结果→scope="" 重查一次（`scope_fallback` 记录原作用域，文本模式打「已自动放宽到全库」；显式 --path 不放宽）；serve /ask 与 argparse 默认 mode auto；`AGENTS_TEMPLATE` 加「问题预分析与检索适配」决策表（六场景×配方×回答策略）。
+  - 教训：df=0 的跨字 bigram（「地卡/住了」）若计入罕见比会把口语查询误推词面 → 罕见比只在词表内 matched token 上算，全词表外单独走「口语改写偏语义」分支。
+- 验证：tests/test_adaptive.py 14/14（清洗/回退/三类分类/冠军保护/限块/元数据/作用域放宽 5 断言）；tests/regression.py hash+st 双后端 recall@5/MRR/拒答全 1.000；真实库 A/B（/tmp/kb_eval/eval_ab.py，旧 v0.2.4=git HEAD:kb.py 导出到 /tmp/kb_eval/kb_old.py）：**hit@1 69%→88%、MRR 0.81→0.91、hit@3/5 94% 持平、时延 4.7→5.1s（模型加载主导）**；此前被稀释的 Q9/Q10/Q12 全部 2→1；新 hybrid（等权+清洗）75%，auto 再 +13pp。
+- 已知残留：Q16「Harness」四模式均 miss——库中 Clippings（Loop/Harness Engineering 长文）被正确优先，14 行小笔记被埋，属标注问题非检索缺陷；Q6「胰岛素抵抗」rank 2 是公开长文压个人化验单（检索无文档权威度概念），待「文档权威度/personal 提升」专题。
+- 同步：README（融合行/参数表/auto FAQ/作用域 FAQ/更新记录 0.3.0）已更新；真实库协议文件已用新模板重渲染（~/.cache/llmwiki/Notebook-0b1b6995de/AGENTS.md v5.0.0）。
+- apply_patch 教训：相对路径解析到会话工作目录（/Users/admin/Vault/Notebook/工作）而非仓库，补丁必须用绝对路径；不相邻的两处改动必须拆独立 hunk（连续上下文要求），否则整补丁拒绝。
+
 ## 部署记录（2026-12-30）
 - 源：`https://github.com/luckylew23/llmwiki-kb.git` → `~/Work/llmwiki-kb`，main `c6911b1`（v5.0.0 混合检索内核）。
 - 部署：`python3 kb.py install` → `~/.local/bin/kb`（copy 方式，升级后需重新 install）；`kb init ~/Vault/Notebook`。
