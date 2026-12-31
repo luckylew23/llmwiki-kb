@@ -52,6 +52,7 @@ _QUERY_STOP_RE = re.compile("|".join(re.escape(w) for w in
 MAX_HITS_PER_PATH = 2        # 同一文档最多占据 top-k 的块数，防单文档霸榜挤掉其他文档
 CHAMPION_MIN_OTHER_RANK = 8  # 冠军保护：另一路排名 ≥ 此值（或未进池）视为“看不见”
 AUTO_SEM_CONF = 0.60         # auto 模式语义置信线：vec top1 余弦低于此值时语义降权
+QUERY_LOG_FILE = "query_log.jsonl"
 # 自适应同步：文件数超过此值时，自动改用 stat(mtime_ns+size) 预筛，只对候选文件算 sha256
 AUTO_META_FILES = 2000
 TOPIC_BOOST = 1.6
@@ -1025,6 +1026,24 @@ def auto_init(root, explicit=None):
     return locate_root(root, explicit)
 
 
+def log_query(base, query, mode, adaptive, hits, empty, scope_fallback, backend):
+    """向索引目录追加一行查询日志（JSONL），用于事后重放评测与调参。"""
+    path = os.path.join(base, QUERY_LOG_FILE)
+    rec = {
+        "ts": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+        "query": query, "mode": mode, "backend": backend,
+        "adaptive": adaptive, "empty": empty,
+        "scope_fallback": scope_fallback,
+        "top1": hits[0]["path"] if hits else None,
+        "top1_score": hits[0]["score"] if hits else None,
+    }
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def cmd_ask(args):
     given = os.path.abspath(os.path.expanduser(args.root))
     root, base, _ = locate_root(given, args.index_dir)
@@ -1066,6 +1085,8 @@ def cmd_ask(args):
                              scope="", mode=args.mode, min_vec=args.min_vec)
     empty, hits, backend = result["empty"], result["hits"], result["backend"]
     chunks = index["chunks"]
+    log_query(base, args.query, args.mode, result.get("adaptive"),
+              hits, empty, scope_fallback, backend)
     if result.get("degraded"):
         print("[提示] " + result["degraded"], file=sys.stderr)
 
@@ -1114,7 +1135,7 @@ def cmd_serve(args):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from urllib.parse import urlparse, parse_qs
 
-    root, _, _ = require_root(args.root, args.index_dir)
+    root, serve_base, _ = require_root(args.root, args.index_dir)
     sync_index(root, args.index_dir, verbose=False)
     state = {"index": load_index(root, args.index_dir)}
     if not state["index"]:
@@ -1169,6 +1190,10 @@ def cmd_serve(args):
                     return
                 result.pop("lex_ranked", None)
                 result.pop("vec_ranked", None)
+                log_query(serve_base, q, (qs.get("mode") or ["auto"])[0],
+                          result.get("adaptive"), result.get("hits", []),
+                          result.get("empty", True),
+                          result.get("scope_fallback"), result.get("backend"))
                 self._send({"version": VERSION, "query": q, "root": root, **result})
                 return
             self._send({"error": "not found",
