@@ -199,14 +199,14 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 | `--explain` | 打印两路召回明细 |
 | `--json` | Agent 结构化输出 |
 | `--no-sync` | 跳过自动增量同步（索引须已存在；省去全库 sha256 扫描） |
-| `--auto-init` | 库未初始化时，若向上找到带 kb 指针的目录则自动建库（也可 `KB_AUTO_INIT=1`） |
+| `--no-auto-init` | 关闭默认自动初始化（库根含 `.obsidian`/`.git`/AGENTS.md 指针时，未建库会自动建） |
 | `--verbose` | 打印作用域与同步信息 |
 
 ### `--json` 输出契约
 
 ```json
 {
-  "version": "0.2.2",
+  "version": "0.2.3",
   "query": "代理认证",
   "root": "/Users/admin/Vault/Notebook",
   "scope": "",
@@ -321,6 +321,10 @@ v0.1.0 起守门改为「top3 最佳命中的查询词覆盖率 ≥ max(2, ⌈40
 `~/Vault/Notebook/artifacts/llmwiki-kb-方案评估.md`（完整性 / 有效性 / 易用性实测与改进优先级）。
 
 ---
+
+## 更新记录（0.2.3）
+
+- **默认自动初始化（零开关）**：`ask` 未找到已建库时，自动向上找库根——优先带 kb 指针（AGENTS.md/CLAUDE.md 含入口标记）的目录，其次含 `.obsidian` 或 `.git` 的 vault 边界——就地建库后继续查询。用户和 agent 都不需要任何 flag / 环境变量；`--no-auto-init` 可关闭。找不到库根标记则维持报错，不会把任意目录误建成库；索引被删同样自愈。
 
 ## 更新记录（0.2.2）
 
