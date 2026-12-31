@@ -200,13 +200,14 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 | `--json` | Agent 结构化输出 |
 | `--no-sync` | 跳过自动增量同步（索引须已存在；省去全库 sha256 扫描） |
 | `--no-auto-init` | 关闭默认自动初始化（库根含 `.obsidian`/`.git`/AGENTS.md 指针时，未建库会自动建） |
+| `--sync-mode auto\|full\|meta` | 增量同步策略；默认 auto：<2000 文件全量 sha256，≥2000 自动切 stat 预筛 |
 | `--verbose` | 打印作用域与同步信息 |
 
 ### `--json` 输出契约
 
 ```json
 {
-  "version": "0.2.3",
+  "version": "0.2.4",
   "query": "代理认证",
   "root": "/Users/admin/Vault/Notebook",
   "scope": "",
@@ -321,6 +322,11 @@ v0.1.0 起守门改为「top3 最佳命中的查询词覆盖率 ≥ max(2, ⌈40
 `~/Vault/Notebook/artifacts/llmwiki-kb-方案评估.md`（完整性 / 有效性 / 易用性实测与改进优先级）。
 
 ---
+
+## 更新记录（0.2.4）
+
+- **自适应增量同步**：文件数 < 2000 走全量 sha256（精确）；≥ 2000 自动切 `meta` 预筛——先比 `mtime_ns+size`，只对变化候选算 sha256，未变文件不读不哈希。无需用户调参；`--sync-mode auto|full|meta` 可强制。touch 不改内容会刷新 stat 记录但不重建索引。
+- **性能修复**：增量复用时按路径归并旧块表（原为逐文件扫全量块表 O(N²)），337 文件库单次同步 1.4s → 0.06s。
 
 ## 更新记录（0.2.3）
 

@@ -30,7 +30,7 @@ from array import array
 from collections import Counter, defaultdict
 from datetime import date, datetime
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 DEFAULT_EXTS = (".md", ".markdown", ".txt", ".text")
 DEFAULT_ST_MODEL = "BAAI/bge-small-zh-v1.5"
 DEFAULT_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章：{q}"
@@ -41,6 +41,8 @@ HASH_VEC_WEIGHT = 0.3
 # st 后端 hybrid 拒答门槛：词面覆盖率弱且 vec top1 余弦低于此值才拒答。
 # bge-small-zh 余弦分布压缩（实测无关 0.28~0.58 / 相关 0.62~0.84），0.30 太低会漏放无关查询。
 ST_REFUSE_COS = 0.58
+# 自适应同步：文件数超过此值时，自动改用 stat(mtime_ns+size) 预筛，只对候选文件算 sha256
+AUTO_META_FILES = 2000
 TOPIC_BOOST = 1.6
 SKIP_DIRS = {".git", ".obsidian", ".trash", "node_modules", "__pycache__", ".llmwiki"}
 VALID_STATUS = {"active", "draft", "deprecated"}
@@ -542,8 +544,9 @@ def sha256_file(path):
 
 
 def do_build(root, ext_str, backend_wanted, reindex=False, explicit=None,
-             follow_links=False, quiet=False):
-    """增量构建核心：只重算 sha256 变更文件，向量按块 ID 复用；无变更则不写盘。"""
+             follow_links=False, quiet=False, sync_mode=None):
+    """增量构建核心：只重算变更文件，向量按块 ID 复用；无变更则不写盘。
+    sync_mode：auto(按库规模自适应)|full(全量 sha256)|meta(先 stat 预筛, 仅候选算 sha256)。"""
     idx_dir, m_path, l_path, v_path, _ = index_paths(root, explicit)
     exts = tuple(e.strip().lower() for e in ext_str.split(",") if e.strip())
     t0 = time.time()
@@ -556,18 +559,39 @@ def do_build(root, ext_str, backend_wanted, reindex=False, explicit=None,
         backend, model = resolve_backend(backend_wanted)
         if reindex:
             old_files, old_chunks = {}, {}
+        req_mode = sync_mode or old_cfg.get("sync_mode", "auto")
+        mode = req_mode if req_mode != "auto" else (
+            "meta" if len(old_files) >= AUTO_META_FILES else "full")
 
         current = scan_files(root, exts, follow_links=follow_links)
         current_set = set(current)
+        old_by_path = defaultdict(list)
+        for c in old_chunks:
+            old_by_path[c["path"]].append(c)   # 按路径归并一次，避免逐文件扫全量块表（O(N²)）
         new_files, chunks = {}, []
-        reused = 0
+        reused = hashed = meta_dirty = 0
         for rel in current:
             full = os.path.join(root, rel)
-            digest = sha256_file(full)
+            st = os.stat(full)
             prev = old_files.get(rel)
-            if prev and prev.get("sha256") == digest and prev.get("exts") == list(exts):
+            same_exts = bool(prev) and prev.get("exts") == list(exts)
+            same_meta = (mode == "meta" and same_exts
+                         and prev.get("mtime_ns") == st.st_mtime_ns
+                         and prev.get("size") == st.st_size)
+            if same_meta:
+                # stat 未变 → 直接复用，不读文件、不算 sha256
                 new_files[rel] = prev
-                chunks.extend(c for c in old_chunks if c["path"] == rel)
+                chunks.extend(old_by_path.get(rel, ()))
+                reused += 1
+                continue
+            digest = sha256_file(full)
+            hashed += 1
+            if prev and prev.get("sha256") == digest and same_exts:
+                # 内容没变（可能只是 touch 过）→ 复用，但刷新 stat 记录以减少后续哈希
+                if prev.get("mtime_ns") != st.st_mtime_ns or prev.get("size") != st.st_size:
+                    meta_dirty += 1
+                new_files[rel] = {**prev, "mtime_ns": st.st_mtime_ns, "size": st.st_size}
+                chunks.extend(old_by_path.get(rel, ()))
                 reused += 1
             else:
                 with open(full, "r", encoding="utf-8", errors="replace") as f:
@@ -576,7 +600,8 @@ def do_build(root, ext_str, backend_wanted, reindex=False, explicit=None,
                 ext = os.path.splitext(rel)[1].lower()
                 file_chunks = (chunk_markdown if ext in (".md", ".markdown") else chunk_plain)(
                     rel, body, start_line, meta)
-                new_files[rel] = {"sha256": digest, "exts": list(exts), "meta": meta}
+                new_files[rel] = {"sha256": digest, "exts": list(exts),
+                                  "mtime_ns": st.st_mtime_ns, "size": st.st_size, "meta": meta}
                 chunks.extend(file_chunks)
 
         algo = algo_version()
@@ -608,7 +633,7 @@ def do_build(root, ext_str, backend_wanted, reindex=False, explicit=None,
         removed = len(set(old_files) - current_set)
         changed = len(current_set & set(old_files)) - reused
         cfg_changed = (old_cfg.get("follow_links", False) != follow_links)
-        dirty = bool(reindex or added or removed or changed or missing
+        dirty = bool(reindex or added or removed or changed or missing or meta_dirty
                      or cfg_changed or legacy_format or not old_manifest)
         if dirty:
             lex = build_lex(chunks)
@@ -616,7 +641,8 @@ def do_build(root, ext_str, backend_wanted, reindex=False, explicit=None,
                 "version": 5,
                 "updated": datetime.now().isoformat(timespec="seconds"),
                 "root": root,
-                "config": {"ext": ext_str, "backend": backend_wanted, "follow_links": follow_links},
+                "config": {"ext": ext_str, "backend": backend_wanted,
+                           "follow_links": follow_links, "sync_mode": req_mode},
                 "backend": backend, "model": model, "dim": dim,
                 "files": new_files, "chunks": chunks,
             })
@@ -627,6 +653,7 @@ def do_build(root, ext_str, backend_wanted, reindex=False, explicit=None,
 
     summary = {"files": len(current), "chunks": len(chunks), "added": added,
                "changed": changed, "removed": removed, "reused": reused,
+               "hashed": hashed, "sync_mode": mode,
                "new_vecs": len(missing), "backend": backend, "model": model,
                "dirty": dirty, "index_dir": idx_dir, "seconds": time.time() - t0}
     if not quiet:
@@ -637,7 +664,7 @@ def do_build(root, ext_str, backend_wanted, reindex=False, explicit=None,
 
 
 def sync_index(root, explicit=None, verbose=False, backend=None, ext=None,
-               reindex=False, follow_links=None):
+               reindex=False, follow_links=None, sync_mode=None):
     """自动追平：沿用上次 build 的配置，仅对 sha256 变化的文件增量更新。"""
     _, m_path, _, _, _ = index_paths(root, explicit)
     old = load_json(m_path, None) or {}
@@ -648,10 +675,12 @@ def sync_index(root, explicit=None, verbose=False, backend=None, ext=None,
         ext or cfg.get("ext", ",".join(DEFAULT_EXTS)),
         backend or cfg.get("backend", "auto"),
         reindex=reindex, explicit=explicit, follow_links=fl, quiet=True,
+        sync_mode=sync_mode,
     )
     if verbose and summary["dirty"] and not reindex:
-        print(f"自动同步：{summary['added']} 新增 / {summary['changed']} 变更 / {summary['removed']} 删除 · "
-              f"新算向量 {summary['new_vecs']} · 索引 {summary['index_dir']}")
+        print(f"自动同步[{summary['sync_mode']}]：{summary['added']} 新增 / {summary['changed']} 变更 / "
+              f"{summary['removed']} 删除 · 哈希 {summary['hashed']} 文件 · 新算向量 {summary['new_vecs']} · "
+              f"{summary.get('seconds', 0):.2f}s")
     return summary
 
 
@@ -921,7 +950,8 @@ def cmd_ask(args):
     if args.no_sync:
         sync = {"dirty": False}
     else:
-        sync = sync_index(root, args.index_dir, verbose=(args.verbose and not args.json))
+        sync = sync_index(root, args.index_dir, verbose=(args.verbose and not args.json),
+                          sync_mode=args.sync_mode)
     index = load_index(root, args.index_dir)
     if not index:
         die("索引构建失败，请运行：kb.py build " + root)
@@ -1166,6 +1196,8 @@ def cmd_stats(args):
     print(f"索引: {base}")
     print(f"文件 {len(m.get('files', {}))} · 块 {len(m.get('chunks', []))} · 后端 {m.get('backend')} / {m.get('model') or '-'} · 维度 {m.get('dim')}")
     print("status 分布（按块）:", dict(status))
+    cfgm = m.get("config", {}).get("sync_mode", "auto")
+    print(f"同步策略: {cfgm}（auto 时 ≥{AUTO_META_FILES} 文件切 meta 预筛）")
     print("最近构建:", m.get("updated"))
 
 
@@ -1436,6 +1468,8 @@ def main():
     a.add_argument("--no-sync", action="store_true", help="跳过自动增量同步")
     a.add_argument("--no-auto-init", action="store_true",
                    help="关闭默认的自动初始化（库根含 .obsidian/.git 或 AGENTS.md 指针时，未建库会自动建）")
+    a.add_argument("--sync-mode", choices=("auto", "full", "meta"), default=None,
+                   help="增量同步策略：auto(默认,按库规模自适应) / full(全量 sha256) / meta(stat 预筛)")
     a.add_argument("--verbose", action="store_true")
     a.set_defaults(func=cmd_ask)
 
