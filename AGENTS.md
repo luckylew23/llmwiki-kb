@@ -1,4 +1,4 @@
-# 文档库协议（轻量 llmwiki）v5.0.0
+# 文档库协议（轻量 llmwiki）v0.1.0
 
 > 本文件由 `kb.py init` 生成于独立索引目录，**不在 raw 事实源内**；agent 会话开始先读本文件。
 > raw 事实源：`<raw 目录绝对路径>`
@@ -12,7 +12,7 @@
 | derived | 上述独立索引目录（`manifest.json` / `lex.json` / `vec.json`） | 由 `kb.py` 自动生成与增量同步，不手改、不备份、不在 raw 内 |
 | schema | 本文件 | 写作规范与问答协议 |
 
-不做 LLM 编译的 wiki 层：主题分类由目录树承载，资料由自己整理。
+不做 LLM 编译的 wiki 层：主题分类由目录树承载，资料由自己手工整理。
 
 ## 工作流（自动增量 + 自动定位）
 
@@ -35,15 +35,18 @@ kb watch <root>                          # 可选常驻监听
 
 - **目录即主题**：一级目录即主题，支持任意深度嵌套；不要另设 `category` 字段，避免双源漂移。
 - `tags` 只表达跨主题横向关联；`status` 控制生命周期；`heading_path` 与 `topic_path` 由路径自动推导。
-- front matter 可选，零元数据也能被索引与引用；正式文档建议补最小集：
+- front matter 可选，零元数据也能被索引与引用；正式文档建议补最小集，sample：
 
 ```markdown
 ---
 title:  Japan visa
 summary: 单次旅游签证材料与流程
-tags: [签证, 旅行]
+author: me
+tags:
+- "签证"
+- "旅行"
 status: active        # active | draft | deprecated
-owner: me
+source: https://travel.com/
 updated: 2026-12-20
 ---
 ```

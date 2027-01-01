@@ -1,5 +1,19 @@
 # llmwiki-kb 项目记忆
 
+## v0.3.1 两阶段检索（2027-01-01，本轮改动，待提交）
+- 触发：用户（m00397）「能不能先用精确词匹配，同时异步启动语义？给用户两个结果」。设计：词面先行 + 后台预编码，输出两个结果供渐进消费。
+- 改动（kb.py）：
+  - `_QueryVecBox`：后台线程预加载模型 + 预编码查询向量（`start/wait`，err 记录异常），仅 `--mode auto/hybrid` 且 st 后端启动。
+  - `query_index` 新增 `vec_box=None, on_lex=None`：on_lex 在 BM25 就绪、未等语义前触发；vec 段 `vec_box.wait()` 替代直调 `encode_texts`。
+  - `cmd_ask` 新增 `--stream`（配合 `--json`）：两行 JSONL——第 1 行 `stage=lex`（带 `elapsed`，词面置信不足时 `empty=true` hits 置空），第 2 行 `stage=fused`（`mode=lex/sem` 时单行 `stage=final`）；不加 --stream 单对象契约不变。文本模式两段 `[词面结果 · Xs]` / `[融合结果 · Ys]`。
+  - 新辅助：`lex_gate_ok`（top5 探针覆盖率门槛，决定先行结果是否展示）、`stage_hits_from_lex`（与最终 hits 同构、含 MAX_HITS_PER_PATH 限块）、`print_hit`。
+  - 降级统一：hybrid/auto 下任何语义编码失败（含 box.err）一律降级纯词面（原逻辑 hash 后端直接 raise）；`--mode sem` 保持报错。`emit_stage1`/最终输出处用 `getattr(args, "stream", False)` 防御（serve 路径无该属性）。
+  - 作用域放宽重查不传 on_lex（阶段一只触发一次）；serve /ask 未动（SSE 留后续）。
+  - `AGENTS_TEMPLATE` 工作流节加 `kb ask . "问题" --json --stream` 用法行；VERSION 0.3.0→0.3.1。
+- 验证：tests/test_two_stage.py 13/13（两行契约/一致性/elapsed 单调/lex 单行 final/文本分段/口语置空/放宽仍两行/事件顺序 on_lex 先于编码完成/box 一致性/出错降级）；tests/test_adaptive.py 全过；tests/regression.py 24/24（recall@5/MRR/拒答 1.000）；真实库 st 冒烟：「我的空腹血糖是多少」词面行 0.0s 置空（gate 保守正确）、融合行 2.6s 命中 bm25_rank=1 且 vec_rank=1、scope_fallback=工作，总耗时 5.1s→3.9s。
+- 已知取舍：词面门槛用 raw 分词（噪声 bigram 抬高 need），口语查询先行行常置空——保守正确但先行价值打折；不针对单题过调（16 题过拟合教训），待 query_log 数据再定。
+- 同步：README（数据流图/检索细节/参数表/JSON 契约/FAQ/更新记录 0.3.1）已更新；协议文件已用新模板重渲染。
+
 ## v0.3.0 自适应检索层（2027-01-01，本轮改动，待提交）
 - 触发：用户要求「代码自动适配问题类型」（m00131）→「预分析+分场景参数+语义化回答」（m00170）→「检索能力拆成模块/函数按场景搭配」（m00175）。设计：能力层原语 + 策略层 auto 默认 + 协议层决策表。
 - 实测驱动（2026-12-31，16 题三模式评测 /tmp/kb_eval/results.json）：sem hit@1=81% 主力，hybrid RRF(k=60) 分数挤 0.029~0.033 会稀释单路冠军（3 道口语题从第1被挤到第2），lex 对「我的/多少」类口语冗词极脆弱，同文档限块前 8 条命中常被单文件占满。

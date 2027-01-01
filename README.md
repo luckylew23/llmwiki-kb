@@ -46,11 +46,13 @@ flowchart LR
   C --> D[BM25 倒排<br/>中英 bigram]
   C --> E[向量缓存<br/>hash 1024 维 / 可选 bge]
   Q["查询<br/>query_tokens 清洗"] --> D
-  Q --> E
+  Q -.->|"_QueryVecBox 后台线程<br/>预加载模型+预编码"| E
   D --> F["classify_query 定权<br/>adaptive_fuse 加权 RRF<br/>+ 冠军保护"]
   E --> F
+  D -.->|"on_lex 钩子<br/>词面先行结果 ~0s"| S["--stream 第 1 行<br/>stage=lex"]
   F --> G[守门与过滤<br/>status/tag/path/余弦]
   G --> H["同文档限块<br/>hits + citation"]
+  H --> T["--stream 第 2 行<br/>stage=fused"]
   H --> I[Agent 按协议作答]
   F -.-> J[("query_log.jsonl<br/>真实查询日志")]
 ```
@@ -83,6 +85,7 @@ flowchart LR
 | 词法 | BM25（k1=1.5, b=0.75）；目录主题词额外加权（TOPIC_BOOST=1.6） |
 | 向量 | 默认 `blake2b` 符号特征哈希（1024 维、零模型）；可选 `BAAI/bge-small-zh-v1.5` |
 | 融合 | 策略层：`--mode auto`（默认）由 `classify_query` 预分析定权 → `adaptive_fuse` 加权 RRF + 冠军保护；`hybrid`（等权 RRF）/`lex`/`sem` 可显式切换。查询侧停用词清洗（不动索引与守门） |
+| 两阶段 | `--mode auto/hybrid` 且 st 后端：`_QueryVecBox` 后台线程预编码查询向量，与同步/BM25 并行；`on_lex` 钩子先出词面先行结果（`--stream` JSONL 或文本分段），再等语义融合出最终结果 |
 | 守门 | hash 后端：top3 查询词覆盖率门槛；st 后端：词面弱且 vec top1 余弦 < `ST_REFUSE_COS`(0.58) 才拒答；`--mode sem` 另有 `--min-vec` 余弦门槛（hash 0.08 / st 0.30） |
 | 过滤 | `status` / `tag` / `path` 前缀；子目录执行时自动把当前目录设为作用域 |
 | 出处 | 每条命中带 `[相对路径#L起始行]`、`heading_path`、`topic_path`、两路排名 |
@@ -221,6 +224,7 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 | `--min-vec F` | 语义余弦门槛，0 关闭（hash 默认 0.08 / st 默认 0.30） |
 | `--explain` | 打印两路召回明细 |
 | `--json` | Agent 结构化输出 |
+| `--stream` | 配合 `--json` 输出两行 JSONL：第 1 行 `stage=lex` 词面先行结果（约 0s 到达），第 2 行 `stage=fused` 融合最终结果（含 `elapsed`）；`--mode lex/sem` 时单行 `stage=final` |
 | `--no-sync` | 跳过自动增量同步（索引须已存在；省去全库 sha256 扫描） |
 | `--no-auto-init` | 关闭默认自动初始化（库根含 `.obsidian`/`.git`/AGENTS.md 指针时，未建库会自动建） |
 | `--sync-mode auto\|full\|meta` | 增量同步策略；默认 auto：<2000 文件全量 sha256，≥2000 自动切 stat 预筛 |
@@ -230,7 +234,7 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 
 ```json
 {
-  "version": "0.2.4",
+  "version": "0.3.1",
   "query": "代理认证",
   "root": "/Users/admin/Vault/Notebook",
   "scope": "",
@@ -256,6 +260,15 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 ```
 
 `synced` 表示本次是否发生了索引写盘；`empty=true` 时 `hits` 为空，Agent 应回答「文档库中没有相关内容」。
+
+`--stream` 时输出为两行 JSONL（仅 auto/hybrid 为两行；lex/sem 单行 `stage=final`）：
+
+```jsonl
+{"stage": "lex", "elapsed": 0.0, "query": "…", "empty": false, "hits": [...]}
+{"version": "0.3.1", …, "stage": "fused", "elapsed": 2.6, "hits": [...]}
+```
+
+第 1 行是词面先行结果：BM25 就绪即输出，不等待模型编码；词面置信不足（`lex_gate_ok` 未过）时 `empty=true`、`hits` 为空，表示「等语义」。Agent 读到第 1 行即可开始起草，第 2 行到达后以此为准定稿。文本模式（无 `--json`）则分两段打印 `[词面结果 · Xs]` 与 `[融合结果 · Ys]`。
 
 ### Agent 接入
 
@@ -323,6 +336,9 @@ v0.1.0 起守门改为「top3 最佳命中的查询词覆盖率 ≥ max(2, ⌈40
 **Q：作用域内没搜到，但要手动 `--no-scope` 太麻烦？**
 v0.3.0 起自动放宽：子目录作用域内 `empty` 时内核自动全库重查一次，`--json` 的 `scope_fallback` 记录原作用域，文本模式打一行提示；显式 `--path` 不放宽（尊重点名意图）。
 
+**Q：语义模型加载慢，能先看点结果吗？**
+v0.3.1 起 `--mode auto/hybrid`（st 后端）走两阶段：查询向量编码进后台线程（`_QueryVecBox`），与同步、BM25 并行；词面排名就绪即通过 `on_lex` 钩子先出「词面先行结果」（`--stream` 的第 1 行 / 文本 `[词面结果]` 段），再等语义融合出最终结果。词面置信不足时先行结果置空（`empty=true`），表示这题得等语义。`--mode lex/sem` 保持单阶段。
+
 **Q：哈希向量能理解同义词/口语改写吗？**
 不能。它是词面分布的随机投影（1024 维，本库词表 90774 token，负载因子 88.6，碰撞高），实测口语改写查询会把无关片段拉进 top3。要语义召回请 `pip install sentence-transformers && kb build <root> --reindex`。
 
@@ -351,6 +367,13 @@ v0.3.0 起自动放宽：子目录作用域内 `empty` 时内核自动全库重�
 `~/Vault/Notebook/artifacts/llmwiki-kb-方案评估.md`（完整性 / 有效性 / 易用性实测与改进优先级）。
 
 ---
+
+## 更新记录（0.3.1）
+
+- **两阶段检索（词面先行 + 异步语义）**：`--mode auto/hybrid` 且 st 后端时，`_QueryVecBox` 后台线程预加载模型并预编码查询向量，与同步、BM25 并行；`on_lex` 钩子在词面排名就绪时先出结果。真实库实测总耗时 5.1s → 3.9s。
+- **`--stream`（配合 `--json`）**：两行 JSONL——第 1 行 `stage=lex` 词面先行结果（含 `elapsed`，词面置信不足时 `empty=true`），第 2 行 `stage=fused` 融合最终结果；`--mode lex/sem` 输出单行 `stage=final`。不加 `--stream` 时原单对象契约不变。文本模式分两段打印 `[词面结果]` / `[融合结果]`。
+- **词面置信门槛 `lex_gate_ok`**：先行结果只在词面信号足够时才展示，避免口语查询被 BM25 的噪声命中误导。
+- **降级统一**：hybrid/auto 下任何语义编码失败（含 box 出错）一律降级纯词面，`--mode sem` 保持报错。
 
 ## 更新记录（0.3.0）
 

@@ -25,12 +25,13 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 from array import array
 from collections import Counter, defaultdict
 from datetime import date, datetime
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 DEFAULT_EXTS = (".md", ".markdown", ".txt", ".text")
 DEFAULT_ST_MODEL = "BAAI/bge-small-zh-v1.5"
 DEFAULT_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章：{q}"
@@ -383,6 +384,34 @@ def encode_texts(texts, backend, model, is_query=False):
             texts = [tpl.format(q=t) for t in texts]
     raw = m.encode(texts, normalize_embeddings=True, show_progress_bar=False)
     return [_normalize([float(x) for x in v]) for v in raw]
+
+
+class _QueryVecBox:
+    """两阶段检索：后台线程预加载语义模型并编码查询向量，与词面检索并行。
+
+    模型加载（约 2~3s）是 auto/hybrid 模式的延迟大头；先起线程再跑 BM25，
+    词面先行结果即可在等待语义前输出。
+    """
+
+    def __init__(self):
+        self.ev = threading.Event()
+        self.qvec = None
+        self.err = None
+
+    def start(self, index, query):
+        def work():
+            try:
+                self.qvec = encode_texts([query], index["backend"], index["model"],
+                                         is_query=True)[0]
+            except BaseException as e:  # 未装 sentence-transformers 等 → 走降级路径
+                self.err = str(e)
+            self.ev.set()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def wait(self):
+        self.ev.wait()
+        return self.qvec
 
 
 # ------------------------------------------------------------------ 路径、定位与锁
@@ -882,7 +911,8 @@ def load_index(root, explicit=None):
 
 
 def query_index(index, query, topk=5, status="active", strict_status=False,
-                tag="", scope="", mode="auto", min_vec=None):
+                tag="", scope="", mode="auto", min_vec=None,
+                vec_box=None, on_lex=None):
     """按策略（mode）对已加载索引执行一次检索，返回结构化结果（不含 version/root/synced）。"""
     chunks, lex, vecs = index["chunks"], index["lex"], index["vecs"]
     backend = index["backend"]
@@ -903,18 +933,30 @@ def query_index(index, query, topk=5, status="active", strict_status=False,
     lex_ranked, vec_ranked = [], []
     if mode in ("hybrid", "lex", "auto"):
         lex_ranked = bm25_rank(lex, qtoks, allowed, pool)
+        if on_lex:
+            # 两阶段钩子：词面排名就绪、尚未等待语义编码时触发（词面先行结果）
+            on_lex(lex_ranked)
     degrade_reason = None
     if mode in ("hybrid", "sem", "auto"):
         try:
-            qvec = encode_texts([query], backend, index["model"], is_query=True)[0]
+            if vec_box is not None and mode in ("hybrid", "auto"):
+                qvec = vec_box.wait()
+                if qvec is None:
+                    raise RuntimeError(vec_box.err or "语义查询向量预编码失败")
+            else:
+                qvec = encode_texts([query], backend, index["model"], is_query=True)[0]
             vec_ranked = vec_rank(vecs, qvec, allowed, pool)
         except RuntimeError as e:
-            # 索引是 st 后端但本机缺 sentence-transformers：hybrid/auto 的设计目标就是
-            # BM25 兜底，降级为纯词面检索继续用；sem 是用户点名要语义，保持报错。
-            if mode == "sem" or backend != "st":
+            # hybrid/auto 的设计目标就是 BM25 兜底：任何语义编码失败（缺
+            # sentence-transformers、预编码 box 出错等）都降级为纯词面检索继续用；
+            # sem 是用户点名要语义，保持报错。
+            if mode == "sem":
                 raise
-            degrade_reason = ("st 后端索引但本机未安装 sentence-transformers，"
-                              "已降级为纯词面检索（等价 --mode lex）")
+            if backend == "st":
+                degrade_reason = ("st 后端索引但本机未安装 sentence-transformers，"
+                                  "已降级为纯词面检索（等价 --mode lex）")
+            else:
+                degrade_reason = f"语义查询向量不可用（{e}），已降级为纯词面检索"
             vec_ranked = []
     adaptive = None
     if degrade_reason and mode in ("hybrid", "auto"):
@@ -1044,6 +1086,54 @@ def log_query(base, query, mode, adaptive, hits, empty, scope_fallback, backend)
         pass
 
 
+def lex_gate_ok(chunks, query, lex_ranked):
+    """阶段一可见性门槛：与 query_index 守门的词面覆盖率逻辑同源（top5 探针）。
+    词面弱时不展示先行结果，避免把只靠常见词上榜的片段先推给用户。"""
+    if not lex_ranked:
+        return False
+    qtok = set(tokenize(query))
+    need = max(2, math.ceil(len(qtok) * 0.4)) if len(qtok) > 2 else min(2, len(qtok))
+    probe = lex_ranked[:5]
+    best = max(len(qtok & set(tokenize(search_text(chunks[i])))) for i, _ in probe)
+    return best >= need
+
+
+def stage_hits_from_lex(chunks, lex_ranked, topk):
+    """阶段一先行结果：与最终 hits 同构（vec_rank 留空），含同文档限块。"""
+    per_path = defaultdict(int)
+    out = []
+    for r, (i, score) in enumerate(lex_ranked, 1):
+        c = chunks[i]
+        if per_path[c["path"]] >= MAX_HITS_PER_PATH:
+            continue
+        per_path[c["path"]] += 1
+        out.append({
+            "rank": len(out) + 1, "path": c["path"], "line_start": c["line_start"],
+            "line_end": c["line_end"], "heading_path": c["heading_path"],
+            "topic_path": c["topic_path"], "text": c["text"],
+            "score": round(score, 6), "bm25_rank": r, "vec_rank": None,
+            "citation": f"[{c['path']}#L{c['line_start']}]",
+        })
+        if len(out) >= topk:
+            break
+    return out
+
+
+def print_hit(h, snippet_len):
+    """文本模式单条命中输出（两阶段共用同一格式）。"""
+    tags = []
+    if h["bm25_rank"]:
+        tags.append(f"BM25 #{h['bm25_rank']}")
+    if h["vec_rank"]:
+        tags.append(f"VEC #{h['vec_rank']}")
+    head = f"{h['heading_path']} › " if h["heading_path"] else ""
+    print(f"{h['rank']}. {h['citation']} {head}score={h['score']:.4f} ({', '.join(tags)})")
+    s = h["text"].replace("\n", " ")
+    if len(s) > snippet_len:
+        s = s[:snippet_len] + "…"
+    print(f"   {s}")
+
+
 def cmd_ask(args):
     given = os.path.abspath(os.path.expanduser(args.root))
     root, base, _ = locate_root(given, args.index_dir)
@@ -1072,9 +1162,37 @@ def cmd_ask(args):
         die("索引构建失败，请运行：kb.py build " + root)
     scope = resolve_scope(root, given, args)
     auto_scoped = bool(scope) and not args.path and not args.no_scope
+    two_stage = args.mode in ("auto", "hybrid")
+    vec_box = None
+    if two_stage and index["backend"] == "st":
+        # 模型加载与查询编码进后台线程，与同步/BM25 并行；词面先行结果先出
+        vec_box = _QueryVecBox()
+        vec_box.start(index, args.query)
+    chunks = index["chunks"]
+    t0 = time.time()
+
+    def emit_stage1(lex_ranked):
+        """词面先行结果：在 query_index 等待语义编码前触发，用户立即可见。"""
+        el = round(time.time() - t0, 2)
+        ok = lex_gate_ok(chunks, args.query, lex_ranked)
+        hits1 = stage_hits_from_lex(chunks, lex_ranked, args.topk) if ok else []
+        if args.json:
+            if getattr(args, "stream", False):
+                print(json.dumps({"stage": "lex", "elapsed": el, "query": args.query,
+                                  "empty": not ok, "hits": hits1},
+                                 ensure_ascii=False), flush=True)
+        elif ok and hits1:
+            print(f"[词面结果 · {el}s]")
+            for h in hits1:
+                print_hit(h, args.snippet)
+            print()
+        else:
+            print(f"[词面结果 · {el}s] 未达词面置信门槛，等待语义融合…")
+
     result = query_index(index, args.query, topk=args.topk, status=args.status,
                          strict_status=args.strict_status, tag=args.tag,
-                         scope=scope, mode=args.mode, min_vec=args.min_vec)
+                         scope=scope, mode=args.mode, min_vec=args.min_vec,
+                         vec_box=vec_box, on_lex=emit_stage1 if two_stage else None)
     scope_fallback = None
     if result["empty"] and auto_scoped:
         # 作用域内无结果自动放宽到全库重查一次；原作用域记入 scope_fallback 供标注来源
@@ -1082,9 +1200,9 @@ def cmd_ask(args):
         scope = ""
         result = query_index(index, args.query, topk=args.topk, status=args.status,
                              strict_status=args.strict_status, tag=args.tag,
-                             scope="", mode=args.mode, min_vec=args.min_vec)
+                             scope="", mode=args.mode, min_vec=args.min_vec,
+                             vec_box=vec_box)
     empty, hits, backend = result["empty"], result["hits"], result["backend"]
-    chunks = index["chunks"]
     log_query(base, args.query, args.mode, result.get("adaptive"),
               hits, empty, scope_fallback, backend)
     if result.get("degraded"):
@@ -1100,13 +1218,20 @@ def cmd_ask(args):
         print()
 
     if args.json:
-        print(json.dumps({
+        payload = {
             "version": VERSION, "query": args.query, "root": root,
             "scope": scope, "backend": backend, "synced": sync["dirty"],
             "empty": empty, "hits": hits,
             "degraded": result.get("degraded"), "adaptive": result.get("adaptive"),
             "scope_fallback": scope_fallback,
-        }, ensure_ascii=False, indent=2))
+        }
+        if getattr(args, "stream", False):
+            # JSONL 两阶段：第 1 行 stage=lex 已先行输出，本行是最终结果
+            payload["stage"] = "fused" if two_stage else "final"
+            payload["elapsed"] = round(time.time() - t0, 2)
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+        else:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
     if scope and args.verbose:
@@ -1116,18 +1241,10 @@ def cmd_ask(args):
     if empty:
         print("文档库中没有相关内容。")
         return
+    if two_stage:
+        print(f"[融合结果 · {round(time.time() - t0, 2)}s]")
     for h in hits:
-        tags = []
-        if h["bm25_rank"]:
-            tags.append(f"BM25 #{h['bm25_rank']}")
-        if h["vec_rank"]:
-            tags.append(f"VEC #{h['vec_rank']}")
-        head = f"{h['heading_path']} › " if h["heading_path"] else ""
-        print(f"{h['rank']}. {h['citation']} {head}score={h['score']:.4f} ({', '.join(tags)})")
-        snippet = h["text"].replace("\n", " ")
-        if len(snippet) > args.snippet:
-            snippet = snippet[:args.snippet] + "…"
-        print(f"   {snippet}")
+        print_hit(h, args.snippet)
 
 
 def cmd_serve(args):
@@ -1500,6 +1617,8 @@ AGENTS_TEMPLATE = """# 文档库协议（轻量 llmwiki）v{version}
 kb init <顶层目录>                       # 首次：外部建索引 + 生成本协议，raw 内零新增
 kb ask <任意目录> "问题" --status active  # 自动向上定位库根与目录作用域，自适应检索
 kb ask . "问题" --json                   # Agent 结构化调用（推荐）
+kb ask . "问题" --json --stream          # 两阶段流式：第 1 行词面先行结果（约 0.5s），
+                                         # 第 2 行语义融合最终结果；先读第 1 行即可开始作答
 kb topics <root>                         # 查看主题目录树
 kb lint <root>                           # 只读体检（分级）
 kb watch <root>                          # 可选常驻监听
@@ -1619,6 +1738,9 @@ def main():
     a.add_argument("--min-vec", type=float, default=None, help="语义余弦门槛，0 关闭")
     a.add_argument("--explain", action="store_true", help="打印两路召回明细")
     a.add_argument("--json", action="store_true", help="Agent 结构化输出")
+    a.add_argument("--stream", action="store_true",
+                   help="两阶段流式输出：文本模式分段打印；配合 --json 为 JSONL"
+                        "（第 1 行 stage=lex 词面先行结果，第 2 行 stage=fused 最终结果）")
     a.add_argument("--no-sync", action="store_true", help="跳过自动增量同步")
     a.add_argument("--no-auto-init", action="store_true",
                    help="关闭默认的自动初始化（库根含 .obsidian/.git 或 AGENTS.md 指针时，未建库会自动建）")
