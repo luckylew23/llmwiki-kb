@@ -4,6 +4,25 @@
 
 核心思路：**词面检索（BM25）兜底 + 特征哈希/语义向量补充 + RRF 融合**，全部在标准库内离线完成；索引、协议、缓存一律外置，事实源目录只读。
 
+```mermaid
+flowchart TB
+  Q["用户问题"] --> A["协议层 · AGENTS.md<br/>预分析问题类型 → 选策略与参数<br/>语义化回答：只基于 hits、逐条标注出处"]
+  A -->|"mode + topk + path/scope"| S["策略层 · query_index（mode）<br/>auto：classify_query 预分析 → 定权 w_lex/w_vec<br/>st 后端置信调制（vec top1 &lt; 0.60 → 语义降权）"]
+  S --> B["能力层（可独立调用的原语）<br/>query_tokens 停用词清洗 → bm25_rank<br/>encode_texts → vec_rank<br/>rrf_fuse（等权）/ adaptive_fuse（加权+冠军保护）"]
+  D["derived 索引<br/>lex.json + vec.bin"] -.-> B
+  B --> G["守门：覆盖率 + 余弦门槛<br/>过滤：status / tag / path"]
+  G --> H["同文档限块 MAX_HITS_PER_PATH=2<br/>hits + citation + adaptive 元数据"]
+  H --> A
+  S -.->|"auto_scoped 空结果→全库重查一次<br/>scope_fallback 标注来源"| S
+  S -.->|"query_log.jsonl（真实查询回灌评测）"| L[("查询日志")]
+```
+
+**三层职责**：
+
+- **协议层**（schema，决策表）：agent 先按「精确字段 / 口语概念 / 个人档案 / 跨主题对比 / 验证辟谣 / 多跳推理」预分析，给参数与回答规则；检索决策权收归内核。
+- **策略层**：`--mode auto`（默认）按问题类型自动搭配下面这批原语；`lex` / `sem` / `hybrid` 可显式覆盖；作用域自动放宽只在此层发生。
+- **能力层**：纯函数，无 I/O、无策略，各自可独立测试与替换。
+
 ---
 
 ## 架构
@@ -26,11 +45,14 @@ flowchart LR
   B --> C[按标题层级分块<br/>行号对齐]
   C --> D[BM25 倒排<br/>中英 bigram]
   C --> E[向量缓存<br/>hash 1024 维 / 可选 bge]
-  Q[查询] --> D --> F[RRF k=60 融合]
-  Q --> E --> F
+  Q["查询<br/>query_tokens 清洗"] --> D
+  Q --> E
+  D --> F["classify_query 定权<br/>adaptive_fuse 加权 RRF<br/>+ 冠军保护"]
+  E --> F
   F --> G[守门与过滤<br/>status/tag/path/余弦]
-  G --> H[hits<br/>片段 + citation]
+  G --> H["同文档限块<br/>hits + citation"]
   H --> I[Agent 按协议作答]
+  F -.-> J[("query_log.jsonl<br/>真实查询日志")]
 ```
 
 ### 存储布局
@@ -47,6 +69,7 @@ flowchart LR
   vec.json         向量元数据（backend/model/dim/algo 指纹 + 块 ID 顺序表）
   vec.bin          float32 向量行（array('f') 二进制，与 vec.json 的 ids 对齐，读取零解析）
   AGENTS.md        写作规范与问答协议
+  query_log.jsonl  查询日志（问题/模式/adaptive 权重/top1/scope_fallback）
 ```
 
 写盘使用文件锁 + 临时文件原子替换，损坏锁自动回收；不同库按绝对路径指纹自动隔离。
