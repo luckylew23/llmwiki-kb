@@ -67,6 +67,21 @@ try:
     check("同文档限块 ≤2", paths.count("工作/deep.md") <= kblib.MAX_HITS_PER_PATH, str(paths))
     check("auto 返回 adaptive 元数据", r.get("adaptive") is not None, str(r.get("adaptive")))
 
+    # 文件名是主题但正文没有该词时：既可召回，也不能放行无关文档。
+    filename_chunk = {"path": "个人/硕士毕业论文-附录(图册).md",
+                      "heading_path": "附录一", "topic_path": "个人", "text": "成本管理功能树"}
+    distractor = {"path": "Clippings/学习地铁图.md", "heading_path": "",
+                  "topic_path": "Clippings", "text": "模型基础知识"}
+    small_chunks = [filename_chunk, distractor]
+    filename_lex = kblib.build_lex(small_chunks)
+    q = "我的毕业设计论文主题是什么"
+    check("文件名纳入 search_text", "硕士毕业论文" in kblib.search_text(filename_chunk))
+    best, need, weak = kblib.lex_coverage(q, small_chunks, [(0, 10.0)], filename_lex)
+    check("文件名主题词窄例外放行", not weak and best < need, f"{best}/{need}")
+    check("无关文件名不触发例外", not kblib.filename_topic_match(q, distractor))
+    check("单词文件名不触发例外", not kblib.filename_topic_match(
+        "高风险地区签证怎么办", {"path": "项目管理/风险管理流程.md"}))
+
     def ask(query, **kw):
         out = StringIO()
         defaults = dict(root=os.path.join(root, "工作"), query=query, index_dir=idx,

@@ -31,7 +31,7 @@ from array import array
 from collections import Counter, defaultdict
 from datetime import date, datetime
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 DEFAULT_EXTS = (".md", ".markdown", ".txt", ".text")
 DEFAULT_ST_MODEL = "BAAI/bge-small-zh-v1.5"
 DEFAULT_QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章：{q}"
@@ -244,9 +244,13 @@ def _split_long_lines(lines, start_line, limit):
 
 
 def search_text(chunk):
+    # 文件名（去扩展名的基名）作为主题信号参与索引与指纹：
+    # 大部分文档的文件名就是主题（如《硕士毕业论文-附录(图册)》），
+    # 正文不含该词时（图册类/图片为主文档）也能被「按名检索」命中。
+    base = os.path.splitext(os.path.basename(chunk.get("path", "")))[0]
     head = chunk["heading_path"] + "\n" if chunk["heading_path"] else ""
     topic = chunk["topic_path"] + "\n" if chunk["topic_path"] else ""
-    return topic + head + chunk["text"]
+    return topic + base + "\n" + head + chunk["text"]
 
 
 # ------------------------------------------------------------------ 分词与向量
@@ -321,7 +325,8 @@ def algo_version():
     tokenize / hash_embedding / search_text / HASH_DIM 等任一变更都会改变探针输出，
     使旧 vec.json 自动失效，无需手工 build --reindex。
     """
-    probe = {"heading_path": "探针 › 标题", "topic_path": "主题 › 子主题",
+    probe = {"path": "探针文档.md", "heading_path": "探针 › 标题",
+             "topic_path": "主题 › 子主题",
              "text": "代理 SSO 认证 hybrid retrieval 高风险事件 24 小时"}
     vec = hash_embedding(search_text(probe))
     raw = "|".join([f"dim={HASH_DIM}", f"boost={TOPIC_BOOST}", f"rrf={RRF_K}",
@@ -988,14 +993,15 @@ def query_index(index, query, topk=5, status="active", strict_status=False,
     if mode == "sem" and vec_ranked and min_vec > 0 and vec_ranked[0][1] < min_vec:
         empty = True
     if ranked:
-        # 守门：top3 中最佳命中的查询词覆盖率须达标（短查询至少 2 个 token），
-        # 避免「高风险多久升级」只命中一半却放行
-        qtok = set(tokenize(query))
-        need = max(2, math.ceil(len(qtok) * 0.4)) if len(qtok) > 2 else min(2, len(qtok))
-        # 词面支持度看 BM25 候选（词法属性，不该被融合顺序影响）；无词法命中时退回融合 top3
+        # 守门：词面支持度看 BM25 候选（词法属性，不该被融合顺序影响）；
+        # 无词法命中时退回融合 top3。
         probe = lex_ranked[:5] if lex_ranked else ranked[:3]
-        best_hits = max(len(qtok & set(tokenize(search_text(chunks[i])))) for i, _ in probe)
-        lex_weak = best_hits < need
+        best, need, lex_weak = lex_coverage(query, chunks, probe, lex)
+        # 唯一放行依据若来自文件名窄例外，不能将无关的语义冠军一并放行。
+        if not lex_weak and best < need:
+            filename_ids = {i for i, _ in lex_ranked if filename_topic_match(query, chunks[i])}
+            ranked = [(i, s) for i, s in ranked if i in filename_ids]
+            ranked.sort(key=lambda item: lex_rank_map.get(item[0], pool + 1))
         if backend == "hash":
             # hash 向量是噪声，只看词面覆盖率
             if lex_weak:
@@ -1086,16 +1092,37 @@ def log_query(base, query, mode, adaptive, hits, empty, scope_fallback, backend)
         pass
 
 
-def lex_gate_ok(chunks, query, lex_ranked):
-    """阶段一可见性门槛：与 query_index 守门的词面覆盖率逻辑同源（top5 探针）。
+def filename_topic_match(query, chunk):
+    """文件名同时包含相邻的两个查询主题 bigram；不以正文零散词放行。"""
+    stem = os.path.splitext(os.path.basename(chunk["path"]))[0]
+    matched = set(query_tokens(query)) & set(tokenize(stem))
+    return len(matched) >= 2 and any(
+        a + b in stem for a in matched for b in matched if a != b)
+
+
+def lex_coverage(query, chunks, probe, lex):
+    """保留原覆盖率守门；仅对文件名中的多个主题词开放窄例外。"""
+    qtok = set(tokenize(query))
+    need = max(2, math.ceil(len(qtok) * 0.4)) if len(qtok) > 2 else min(2, len(qtok))
+    best = max((len(qtok & set(tokenize(search_text(chunks[i])))) for i, _ in probe),
+               default=0)
+    if best >= need:
+        return best, need, False
+    # 文件名往往就是主题，但不能让正文中零星的两个词放行无关问题。
+    # 文件名至少同时命中两个查询 bigram，且两者在文件名中相邻（如 毕业+论文）。
+    for i, _ in probe:
+        if filename_topic_match(query, chunks[i]):
+            return best, need, False
+    return best, need, True
+
+
+def lex_gate_ok(chunks, query, lex_ranked, lex):
+    """阶段一可见性门槛：与 query_index 守门共用 lex_coverage（top5 探针）。
     词面弱时不展示先行结果，避免把只靠常见词上榜的片段先推给用户。"""
     if not lex_ranked:
         return False
-    qtok = set(tokenize(query))
-    need = max(2, math.ceil(len(qtok) * 0.4)) if len(qtok) > 2 else min(2, len(qtok))
-    probe = lex_ranked[:5]
-    best = max(len(qtok & set(tokenize(search_text(chunks[i])))) for i, _ in probe)
-    return best >= need
+    _, _, weak = lex_coverage(query, chunks, lex_ranked[:5], lex)
+    return not weak
 
 
 def stage_hits_from_lex(chunks, lex_ranked, topk):
@@ -1174,7 +1201,7 @@ def cmd_ask(args):
     def emit_stage1(lex_ranked):
         """词面先行结果：在 query_index 等待语义编码前触发，用户立即可见。"""
         el = round(time.time() - t0, 2)
-        ok = lex_gate_ok(chunks, args.query, lex_ranked)
+        ok = lex_gate_ok(chunks, args.query, lex_ranked, index["lex"])
         hits1 = stage_hits_from_lex(chunks, lex_ranked, args.topk) if ok else []
         if args.json:
             if getattr(args, "stream", False):
