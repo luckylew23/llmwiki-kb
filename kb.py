@@ -59,6 +59,7 @@ AUTO_META_FILES = 2000
 TOPIC_BOOST = 1.6
 SKIP_DIRS = {".git", ".obsidian", ".trash", "node_modules", "__pycache__", ".llmwiki"}
 VALID_STATUS = {"active", "draft", "deprecated"}
+VALID_TYPES = {"stable", "log", "reference", "index", "inbox"}
 SKIP_FILES = {"AGENTS.md", "CLAUDE.md", "GEMINI.md"}
 AGENTS_ENTRY_MARK = "# 文档库协议（指针"
 AGENTS_ENTRY = """# 文档库协议（指针，勿手改）
@@ -1504,6 +1505,11 @@ def cmd_lint(args):
             status = meta.get("status", "")
             if status and status not in VALID_STATUS:
                 add("ERROR", rel, f"status 非法值 {status}")
+            doc_type = meta.get("type", "")
+            if doc_type and doc_type not in VALID_TYPES:
+                add("ERROR", rel, f"type 非法值 {doc_type}（允许：{', '.join(sorted(VALID_TYPES))}）")
+            if doc_type == "log" and status == "active" and "updated" not in meta:
+                add("WARN", rel, "type=log 建议填写 updated，便于判断日志新鲜度")
             updated = str(meta.get("updated", ""))
             try:
                 d = date.fromisoformat(updated)
@@ -1553,6 +1559,34 @@ def cmd_lint(args):
             print(f"  … 其余 {len(shown) - args.limit} 项已省略（--limit 调整）")
     if counts["ERROR"]:
         sys.exit(1)
+
+
+def cmd_hook(args):
+    """安装可选 Git hook：提交前审计，提交后增量刷新索引。"""
+    root, _, _ = require_root(args.root, args.index_dir)
+    git_dir = os.path.join(root, ".git")
+    if not os.path.isdir(git_dir):
+        die(f"不是 Git 仓库：{root}")
+    hooks = os.path.join(git_dir, "hooks")
+    os.makedirs(hooks, exist_ok=True)
+    lint_hook = os.path.join(hooks, "pre-commit")
+    refresh_hook = os.path.join(hooks, "post-commit")
+    lint_body = f'''#!/bin/sh
+# llmwiki-kb: 提交前质量门禁（保留已有 hook 内容由用户自行合并）
+exec kb lint "{root}" --index-dir "{args.index_dir or ''}" --level ERROR
+'''
+    refresh_body = f'''#!/bin/sh
+# llmwiki-kb: 提交后增量刷新派生索引；raw 文件仍是唯一事实源
+kb build "{root}" --index-dir "{args.index_dir or ''}" --sync-mode meta >/dev/null 2>&1 || true
+'''
+    for path, body in ((lint_hook, lint_body), (refresh_hook, refresh_body)):
+        if os.path.exists(path) and not args.force:
+            print(f"跳过：{path} 已存在（使用 --force 覆盖）")
+            continue
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.chmod(path, 0o755)
+        print(f"已安装：{path}")
 
 
 def cmd_watch(args):
@@ -1680,6 +1714,9 @@ agent 侧再按下表做二次适配——预分析问题类型 → 选方法与
 
 - **目录即主题**：一级目录即主题，支持任意深度嵌套；不要另设 `category` 字段，避免双源漂移。
 - `tags` 只表达跨主题横向关联；`status` 控制生命周期；`heading_path` 与 `topic_path` 由路径自动推导。
+- `type` 可选：`stable`（稳定知识）/ `log`（日期流水）/ `reference`（配置与摘录）/
+  `index`（导航）/ `inbox`（速记）；供 lint 审计与回答时辨别资料性质，不改变检索排序。
+  日志变更按块增量更新，无需禁用向量缓存。
 - front matter 可选，零元数据也能被索引与引用；正式文档建议补最小集：
 
 ```markdown
@@ -1688,6 +1725,7 @@ title:  Japan visa
 summary: 单次旅游签证材料与流程
 tags: [签证, 旅行]
 status: active        # active | draft | deprecated
+type: reference       # 可选；log / stable / index / inbox
 owner: me
 updated: 2026-12-20
 ---
@@ -1810,6 +1848,12 @@ def main():
                    help="最低显示级别：WARN 会隐藏 INFO 噪音")
     l.add_argument("--limit", type=int, default=100, help="最多打印条数")
     l.set_defaults(func=cmd_lint)
+
+    hk = sub.add_parser("hook", help="安装可选 Git 提交审计与索引刷新 hook")
+    hk.add_argument("root", nargs="?", default=".")
+    add_index_dir(hk)
+    hk.add_argument("--force", action="store_true", help="覆盖已有 pre-commit/post-commit hook")
+    hk.set_defaults(func=cmd_hook)
 
     sv = sub.add_parser("serve", help="极简 HTTP 服务（标准库）：/ask /stats /reload /health")
     sv.add_argument("root", nargs="?", default=".")

@@ -110,6 +110,15 @@ try:
     check("--no-scope 直接全库不记 fallback", d.get("scope_fallback") is None
           and any(h["path"] == "个人/report.md" for h in d["hits"]),
           f"fallback={d.get('scope_fallback')}")
+
+    # 精确配置/编号查询：验证文件名纳入后仍由词面路主导，避免语义漂移。
+    with open(os.path.join(root, "个人", "CarMDX.md"), "w", encoding="utf-8") as f:
+        f.write("---\ntitle: CarMDX\nstatus: active\ntype: reference\nupdated: 2027-01-01\n---\n\n机油：0w20。车架号：5KCYD7832HB300972。\n")
+    kblib.do_build(root, ".md", "hash", explicit=idx, quiet=True)
+    x = kblib.load_index(root, idx)
+    exact = kblib.query_index(x, "车架号 5KCYD7832HB300972", topk=3, scope="个人", mode="auto")
+    check("精确配置查询命中 reference", exact["hits"] and exact["hits"][0]["path"] == "个人/CarMDX.md",
+          str([h["path"] for h in exact["hits"]]))
 finally:
     shutil.rmtree(root, ignore_errors=True)
     shutil.rmtree(idx, ignore_errors=True)

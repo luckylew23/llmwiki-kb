@@ -203,12 +203,27 @@ KB_EMB_MODEL=BAAI/bge-m3 kb build ~/Vault/Notebook --reindex   # 可选换模型
 | `kb protocol <目录>` | 打印协议全文 |
 | `kb topics <目录>` | 查看主题目录树与各主题文档数 |
 | `kb lint <目录> [--level WARN] [--limit 100]` | 只读体检，分级 + 噪音过滤 |
+| `kb hook <目录> [--force]` | 安装 Git `pre-commit`（ERROR 拦提交）与 `post-commit`（增量刷新索引）hook；已有 hook 默认跳过 |
 | `kb stats <目录>` | 索引统计（自动同步） |
 | `kb build <目录> [--reindex] [--backend auto\|hash\|st]` | 手动重建或切换语义后端 |
 | `kb watch <目录> [--interval 3]` | 可选常驻监听 |
 | `kb doctor <目录>` | 环境与索引自检 |
 | `kb serve <目录> [--port 8399]` | 本地 HTTP 入口：`/ask` `/stats` `/reload` `/health` |
 | `kb install` | 安装为全局 `kb` 命令（软链，仓库更新即生效） |
+
+### 知识类型与质量门禁
+
+`type` 是可选的元数据，帮助人和审计工具区分稳定知识、流水日志和外部资料；**不改变检索结果，不额外改写原文，也不会禁止向量缓存**。普通文件变更已经按块复用未变向量，仅重算变更块，因此不为 `log` 做特殊索引旁路。
+
+| `type` | 适用内容 |
+| --- | --- |
+| `stable` | 稳定结论、规范、长期有效的正文 |
+| `log` | 日期记录、检查记录、流水日志（建议填写 `updated`） |
+| `reference` | 配置项、型号、摘录等可按精确词检索的资料 |
+| `index` | 主题索引、目录导航 |
+| `inbox` | 尚未整理的速记 |
+
+`kb lint` 会检查非法 `type`，并对缺少 `updated` 的 active 日志给出 WARN；ERROR 退出码为 1。可显式执行 `kb hook <目录>` 安装质量门禁：提交前 `kb lint --level ERROR`，提交后用 `kb build --sync-mode meta` 增量刷新索引。已有 hook 默认不覆盖，`--force` 才覆盖，不擅自接入 Git 提交流程。
 
 ### `ask` 参数
 
